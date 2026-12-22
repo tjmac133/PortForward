@@ -1,0 +1,9 @@
+# Local forwarding rules (may contain SSH hosts/passwords/passphrases)
+rules.json
+rules.json.tmp
+port-forward-rules-*.json
+
+# Logs & temporary files
+*.log
+*.pid
+*.tmp
