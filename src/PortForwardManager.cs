@@ -7,6 +7,9 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -2017,6 +2020,875 @@ namespace PortForwardManager
         }
     }
 
+    public class SyncConfig
+    {
+        public string webdavUrl { get; set; }
+        public string username { get; set; }
+        public string password { get; set; }
+        public string masterPassword { get; set; }
+        public string lastSyncTime { get; set; }
+    }
+
+    public class SyncPayload
+    {
+        public int version { get; set; }
+        public string exportedAt { get; set; }
+        public string machineName { get; set; }
+        public List<RuleConfig> rules { get; set; }
+        public Dictionary<string, string> keys { get; set; }
+    }
+
+    internal static class SyncCrypto
+    {
+        private static readonly byte[] Magic = Encoding.ASCII.GetBytes("PFM1");
+        private const int SaltLen = 16;
+        private const int IvLen = 16;
+        private const int MacLen = 32;
+        private const int Iterations = 100000;
+
+        public static byte[] Encrypt(byte[] plaintext, string masterPassword)
+        {
+            byte[] salt = new byte[SaltLen];
+            byte[] iv = new byte[IvLen];
+            using (var rng = new RNGCryptoServiceProvider())
+            {
+                rng.GetBytes(salt);
+                rng.GetBytes(iv);
+            }
+
+            byte[] encKey;
+            byte[] macKey;
+            DeriveKeys(masterPassword, salt, out encKey, out macKey);
+
+            byte[] cipherBytes;
+            using (var aes = Aes.Create())
+            {
+                aes.KeySize = 256;
+                aes.Mode = CipherMode.CBC;
+                aes.Padding = PaddingMode.PKCS7;
+                aes.Key = encKey;
+                aes.IV = iv;
+                using (var ms = new MemoryStream())
+                {
+                    using (var cs = new CryptoStream(ms, aes.CreateEncryptor(), CryptoStreamMode.Write))
+                    {
+                        cs.Write(plaintext, 0, plaintext.Length);
+                        cs.FlushFinalBlock();
+                    }
+                    cipherBytes = ms.ToArray();
+                }
+            }
+
+            byte[] mac = ComputeHmac(macKey, Magic, salt, iv, cipherBytes);
+
+            using (var outMs = new MemoryStream())
+            {
+                outMs.Write(Magic, 0, Magic.Length);
+                outMs.Write(salt, 0, salt.Length);
+                outMs.Write(iv, 0, iv.Length);
+                outMs.Write(mac, 0, mac.Length);
+                outMs.Write(cipherBytes, 0, cipherBytes.Length);
+                return outMs.ToArray();
+            }
+        }
+
+        public static byte[] Decrypt(byte[] envelope, string masterPassword)
+        {
+            int headerLen = Magic.Length + SaltLen + IvLen + MacLen;
+            if (envelope == null || envelope.Length <= headerLen)
+            {
+                throw new InvalidOperationException("云端备份文件格式无效或已损坏。");
+            }
+
+            for (int i = 0; i < Magic.Length; i++)
+            {
+                if (envelope[i] != Magic[i])
+                {
+                    throw new InvalidOperationException("云端文件不是有效的 PortForwardManager 加密备份。");
+                }
+            }
+
+            byte[] salt = new byte[SaltLen];
+            byte[] iv = new byte[IvLen];
+            byte[] storedMac = new byte[MacLen];
+            int cipherLen = envelope.Length - headerLen;
+            byte[] cipherBytes = new byte[cipherLen];
+
+            int offset = Magic.Length;
+            Buffer.BlockCopy(envelope, offset, salt, 0, SaltLen); offset += SaltLen;
+            Buffer.BlockCopy(envelope, offset, iv, 0, IvLen); offset += IvLen;
+            Buffer.BlockCopy(envelope, offset, storedMac, 0, MacLen); offset += MacLen;
+            Buffer.BlockCopy(envelope, offset, cipherBytes, 0, cipherLen);
+
+            byte[] encKey;
+            byte[] macKey;
+            DeriveKeys(masterPassword, salt, out encKey, out macKey);
+
+            byte[] computedMac = ComputeHmac(macKey, Magic, salt, iv, cipherBytes);
+            int diff = 0;
+            for (int i = 0; i < MacLen; i++)
+            {
+                diff |= storedMac[i] ^ computedMac[i];
+            }
+            if (diff != 0)
+            {
+                throw new InvalidOperationException("同步主密码错误，或云端备份文件已被篡改。");
+            }
+
+            using (var aes = Aes.Create())
+            {
+                aes.KeySize = 256;
+                aes.Mode = CipherMode.CBC;
+                aes.Padding = PaddingMode.PKCS7;
+                aes.Key = encKey;
+                aes.IV = iv;
+                using (var ms = new MemoryStream(cipherBytes))
+                using (var cs = new CryptoStream(ms, aes.CreateDecryptor(), CryptoStreamMode.Read))
+                using (var plainMs = new MemoryStream())
+                {
+                    cs.CopyTo(plainMs);
+                    return plainMs.ToArray();
+                }
+            }
+        }
+
+        private static void DeriveKeys(string password, byte[] salt, out byte[] encKey, out byte[] macKey)
+        {
+            using (var kdf = new Rfc2898DeriveBytes(password ?? "", salt, Iterations))
+            {
+                encKey = kdf.GetBytes(32);
+                macKey = kdf.GetBytes(32);
+            }
+        }
+
+        private static byte[] ComputeHmac(byte[] macKey, byte[] magic, byte[] salt, byte[] iv, byte[] cipher)
+        {
+            using (var hmac = new HMACSHA256(macKey))
+            using (var ms = new MemoryStream())
+            {
+                ms.Write(magic, 0, magic.Length);
+                ms.Write(salt, 0, salt.Length);
+                ms.Write(iv, 0, iv.Length);
+                ms.Write(cipher, 0, cipher.Length);
+                return hmac.ComputeHash(ms.ToArray());
+            }
+        }
+    }
+
+    internal static class WebDavClient
+    {
+        private const string DefaultFileName = "port-forward-sync.pfmenc";
+
+        static WebDavClient()
+        {
+            try
+            {
+                // Enable TLS 1.2 on .NET Framework 4.x
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
+            }
+            catch { }
+        }
+
+        public static void ResolveUrls(string rawUrl, out string folderUrl, out string fileUrl)
+        {
+            string url = (rawUrl ?? "").Trim();
+            if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+                !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("WebDAV 地址必须以 http:// 或 https:// 开头。");
+            }
+
+            if (url.EndsWith(".pfmenc", StringComparison.OrdinalIgnoreCase) ||
+                url.EndsWith(".bin", StringComparison.OrdinalIgnoreCase) ||
+                url.EndsWith(".dat", StringComparison.OrdinalIgnoreCase))
+            {
+                fileUrl = url;
+                int idx = url.LastIndexOf('/');
+                folderUrl = idx > 8 ? url.Substring(0, idx + 1) : url;
+            }
+            else
+            {
+                folderUrl = url.EndsWith("/") ? url : (url + "/");
+                fileUrl = folderUrl + DefaultFileName;
+            }
+        }
+
+        private static HttpWebRequest CreateRequest(string url, string method, string username, string password)
+        {
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = method;
+            req.Timeout = 15000;
+            req.ReadWriteTimeout = 15000;
+            req.UserAgent = "PortForwardManager/1.0";
+            if (!string.IsNullOrEmpty(username))
+            {
+                string token = Convert.ToBase64String(Encoding.UTF8.GetBytes(username + ":" + (password ?? "")));
+                req.Headers["Authorization"] = "Basic " + token;
+            }
+            return req;
+        }
+
+        public static string TestConnection(string rawUrl, string username, string password)
+        {
+            string folderUrl, fileUrl;
+            ResolveUrls(rawUrl, out folderUrl, out fileUrl);
+
+            try
+            {
+                var req = CreateRequest(folderUrl, "PROPFIND", username, password);
+                req.Headers["Depth"] = "0";
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                {
+                    return string.Format("连接成功 (HTTP {0})，同步目标: {1}", (int)resp.StatusCode, fileUrl);
+                }
+            }
+            catch (WebException ex)
+            {
+                var resp = ex.Response as HttpWebResponse;
+                if (resp != null)
+                {
+                    int code = (int)resp.StatusCode;
+                    if (code == 404)
+                    {
+                        return "认证通过，目标目录尚不存在（首次上传时将自动创建）";
+                    }
+                    if (code == 401 || code == 403)
+                    {
+                        throw new InvalidOperationException("认证失败 (HTTP " + code + ")，请检查 WebDAV 账号和应用密码。");
+                    }
+                    throw new InvalidOperationException("WebDAV 返回错误: HTTP " + code + " " + resp.StatusDescription);
+                }
+                throw new InvalidOperationException("连接失败: " + ex.Message);
+            }
+        }
+
+        private static void EnsureFolderExists(string folderUrl, string username, string password)
+        {
+            try
+            {
+                var req = CreateRequest(folderUrl, "MKCOL", username, password);
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                {
+                    // Created
+                }
+            }
+            catch (WebException ex)
+            {
+                var resp = ex.Response as HttpWebResponse;
+                if (resp != null)
+                {
+                    int code = (int)resp.StatusCode;
+                    // 405 Method Not Allowed / 301 / 409 usually means folder already exists
+                    if (code == 405 || code == 301 || code == 302) return;
+                }
+            }
+        }
+
+        public static string Upload(string rawUrl, string username, string password, byte[] data)
+        {
+            string folderUrl, fileUrl;
+            ResolveUrls(rawUrl, out folderUrl, out fileUrl);
+
+            EnsureFolderExists(folderUrl, username, password);
+
+            try
+            {
+                var req = CreateRequest(fileUrl, "PUT", username, password);
+                req.ContentType = "application/octet-stream";
+                req.ContentLength = data.Length;
+                using (var stream = req.GetRequestStream())
+                {
+                    stream.Write(data, 0, data.Length);
+                }
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                {
+                    return fileUrl;
+                }
+            }
+            catch (WebException ex)
+            {
+                var resp = ex.Response as HttpWebResponse;
+                if (resp != null)
+                {
+                    int code = (int)resp.StatusCode;
+                    if (code == 401 || code == 403)
+                    {
+                        throw new InvalidOperationException("WebDAV 认证失败 (HTTP " + code + ")，请检查账号和应用密码。");
+                    }
+                    throw new InvalidOperationException("上传失败: HTTP " + code + " " + resp.StatusDescription);
+                }
+                throw new InvalidOperationException("上传失败: " + ex.Message);
+            }
+        }
+
+        public static byte[] Download(string rawUrl, string username, string password)
+        {
+            string folderUrl, fileUrl;
+            ResolveUrls(rawUrl, out folderUrl, out fileUrl);
+
+            try
+            {
+                var req = CreateRequest(fileUrl, "GET", username, password);
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var stream = resp.GetResponseStream())
+                using (var ms = new MemoryStream())
+                {
+                    if (stream != null) stream.CopyTo(ms);
+                    return ms.ToArray();
+                }
+            }
+            catch (WebException ex)
+            {
+                var resp = ex.Response as HttpWebResponse;
+                if (resp != null)
+                {
+                    int code = (int)resp.StatusCode;
+                    if (code == 404)
+                    {
+                        throw new InvalidOperationException("云端尚未找到备份文件 (" + fileUrl + ")，请先在旧机器上执行上传。");
+                    }
+                    if (code == 401 || code == 403)
+                    {
+                        throw new InvalidOperationException("WebDAV 认证失败 (HTTP " + code + ")，请检查账号和应用密码。");
+                    }
+                    throw new InvalidOperationException("下载失败: HTTP " + code + " " + resp.StatusDescription);
+                }
+                throw new InvalidOperationException("下载失败: " + ex.Message);
+            }
+        }
+    }
+
+    public class WebDavSyncDialog : Form
+    {
+        private readonly string _syncConfigPath;
+        private readonly string _keysDir;
+        private readonly Func<List<RuleConfig>> _getRules;
+        private readonly Action<List<RuleConfig>, bool> _applyRules;
+        private readonly Action<string, string, bool> _log;
+
+        private readonly TextBox _txtUrl;
+        private readonly TextBox _txtUser;
+        private readonly TextBox _txtPass;
+        private readonly TextBox _txtMasterPass;
+        private readonly CheckBox _chkSaveConfig;
+        private readonly Label _lblStatus;
+        private readonly Button _btnTest;
+        private readonly Button _btnUpload;
+        private readonly Button _btnDownload;
+
+        public WebDavSyncDialog(
+            Func<List<RuleConfig>> getRules,
+            Action<List<RuleConfig>, bool> applyRules,
+            Action<string, string, bool> log)
+        {
+            _getRules = getRules;
+            _applyRules = applyRules;
+            _log = log;
+            _syncConfigPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "sync.json");
+            _keysDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "keys");
+
+            var saved = LoadSyncConfig();
+
+            Text = "WebDAV 云同步（端到端加密 · 含证书）";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            Font = new Font("Microsoft YaHei UI", 9.5f);
+            BackColor = Color.White;
+            AutoScaleMode = AutoScaleMode.None;
+            AutoSize = true;
+            AutoSizeMode = AutoSizeMode.GrowAndShrink;
+
+            float scale = 1f;
+            using (var g = CreateGraphics())
+            {
+                if (g.DpiX > 96f) scale = g.DpiX / 96f;
+            }
+            Func<int, int> S = delegate(int px) { return (int)Math.Round(px * scale); };
+
+            var root = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 2,
+                Padding = new Padding(S(22), S(18), S(22), S(18)),
+                BackColor = Color.White
+            };
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(104)));
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(390)));
+
+            int row = 0;
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.Controls.Add(MakeLabel("WebDAV 地址："), 0, row);
+            _txtUrl = new TextBox
+            {
+                Text = !string.IsNullOrEmpty(saved.webdavUrl) ? saved.webdavUrl : "https://dav.jianguoyun.com/dav/PortForwardManager/",
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, S(5), 0, S(5))
+            };
+            root.Controls.Add(_txtUrl, 1, row++);
+
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.Controls.Add(MakeLabel("WebDAV 账号："), 0, row);
+            _txtUser = new TextBox
+            {
+                Text = saved.username ?? "",
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, S(5), 0, S(5))
+            };
+            root.Controls.Add(_txtUser, 1, row++);
+
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.Controls.Add(MakeLabel("应用密码："), 0, row);
+            _txtPass = new TextBox
+            {
+                Text = saved.password ?? "",
+                UseSystemPasswordChar = true,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, S(5), 0, S(5))
+            };
+            root.Controls.Add(_txtPass, 1, row++);
+
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.Controls.Add(MakeLabel("同步主密码："), 0, row);
+            _txtMasterPass = new TextBox
+            {
+                Text = saved.masterPassword ?? "",
+                UseSystemPasswordChar = true,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, S(5), 0, S(5))
+            };
+            root.Controls.Add(_txtMasterPass, 1, row++);
+
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            var lblHint = new Label
+            {
+                Text = "安全说明：所有规则及 SSH 证书/私钥均先在本地使用「同步主密码」通过 AES-256 加密后再上传，云端无法查看明文。换机拉取后证书会自动还原至本机 keys 目录并修正路径。",
+                AutoSize = true,
+                MaximumSize = new Size(S(390), 0),
+                ForeColor = Color.FromArgb(100, 116, 139),
+                Font = new Font("Microsoft YaHei UI", 8.5f),
+                Margin = new Padding(0, S(2), 0, S(8))
+            };
+            root.Controls.Add(lblHint, 1, row++);
+
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            _chkSaveConfig = new CheckBox
+            {
+                Text = "记住 WebDAV 与主密码到本机 sync.json（已加入 .gitignore）",
+                AutoSize = true,
+                Checked = true,
+                Margin = new Padding(0, S(2), 0, S(8)),
+                ForeColor = Color.FromArgb(30, 41, 59),
+                Cursor = Cursors.Hand
+            };
+            root.Controls.Add(_chkSaveConfig, 1, row++);
+
+            // Action buttons row
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            var actionFlow = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                WrapContents = true,
+                Margin = new Padding(0, S(6), 0, S(6))
+            };
+
+            _btnTest = new Button
+            {
+                Text = "测试连接",
+                AutoSize = true,
+                Height = S(34),
+                Padding = new Padding(S(10), 0, S(10), 0),
+                Margin = new Padding(0, 0, S(8), 0),
+                BackColor = Color.White,
+                ForeColor = Color.FromArgb(51, 65, 85),
+                FlatStyle = FlatStyle.Flat,
+                Cursor = Cursors.Hand
+            };
+            _btnTest.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+            _btnTest.Click += OnTestClick;
+
+            _btnUpload = new Button
+            {
+                Text = "上传到云端（加密备份）",
+                AutoSize = true,
+                Height = S(34),
+                Padding = new Padding(S(12), 0, S(12), 0),
+                Margin = new Padding(0, 0, S(8), 0),
+                BackColor = Color.FromArgb(37, 99, 235),
+                ForeColor = Color.White,
+                FlatStyle = FlatStyle.Flat,
+                Cursor = Cursors.Hand
+            };
+            _btnUpload.FlatAppearance.BorderSize = 0;
+            _btnUpload.Click += OnUploadClick;
+
+            _btnDownload = new Button
+            {
+                Text = "从云端拉取（解密还原）",
+                AutoSize = true,
+                Height = S(34),
+                Padding = new Padding(S(12), 0, S(12), 0),
+                Margin = new Padding(0),
+                BackColor = Color.FromArgb(240, 253, 244),
+                ForeColor = Color.FromArgb(21, 128, 61),
+                FlatStyle = FlatStyle.Flat,
+                Cursor = Cursors.Hand
+            };
+            _btnDownload.FlatAppearance.BorderColor = Color.FromArgb(134, 239, 172);
+            _btnDownload.Click += OnDownloadClick;
+
+            actionFlow.Controls.Add(_btnTest);
+            actionFlow.Controls.Add(_btnUpload);
+            actionFlow.Controls.Add(_btnDownload);
+            root.Controls.Add(actionFlow, 0, row);
+            root.SetColumnSpan(actionFlow, 2);
+            row++;
+
+            // Status label
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            _lblStatus = new Label
+            {
+                Text = string.IsNullOrEmpty(saved.lastSyncTime) ? "提示：支持坚果云、Nextcloud、Alist、群晖等任意标准 WebDAV 服务" : ("上次同步：" + saved.lastSyncTime),
+                AutoSize = true,
+                MaximumSize = new Size(S(490), 0),
+                ForeColor = Color.FromArgb(71, 85, 105),
+                Margin = new Padding(0, S(6), 0, S(10))
+            };
+            root.Controls.Add(_lblStatus, 0, row);
+            root.SetColumnSpan(_lblStatus, 2);
+            row++;
+
+            // Close button
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            var closeFlow = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                FlowDirection = FlowDirection.RightToLeft,
+                Margin = new Padding(0)
+            };
+            var btnClose = new Button
+            {
+                Text = "关闭",
+                Size = new Size(S(88), S(32)),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.White,
+                ForeColor = Color.FromArgb(51, 65, 85),
+                Cursor = Cursors.Hand,
+                DialogResult = DialogResult.Cancel
+            };
+            btnClose.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+            closeFlow.Controls.Add(btnClose);
+            root.Controls.Add(closeFlow, 0, row);
+            root.SetColumnSpan(closeFlow, 2);
+
+            Controls.Add(root);
+            CancelButton = btnClose;
+        }
+
+        private static Label MakeLabel(string text)
+        {
+            return new Label
+            {
+                Text = text,
+                AutoSize = true,
+                Anchor = AnchorStyles.Left,
+                TextAlign = ContentAlignment.MiddleLeft,
+                ForeColor = Color.FromArgb(51, 65, 85)
+            };
+        }
+
+        private SyncConfig LoadSyncConfig()
+        {
+            if (File.Exists(_syncConfigPath))
+            {
+                try
+                {
+                    string json = File.ReadAllText(_syncConfigPath, Encoding.UTF8);
+                    var serializer = new JavaScriptSerializer();
+                    var cfg = serializer.Deserialize<SyncConfig>(json);
+                    if (cfg != null) return cfg;
+                }
+                catch { }
+            }
+            return new SyncConfig();
+        }
+
+        private void SaveSyncConfigIfChecked(string lastSyncTime)
+        {
+            if (!_chkSaveConfig.Checked) return;
+            try
+            {
+                var cfg = new SyncConfig
+                {
+                    webdavUrl = _txtUrl.Text.Trim(),
+                    username = _txtUser.Text.Trim(),
+                    password = _txtPass.Text,
+                    masterPassword = _txtMasterPass.Text,
+                    lastSyncTime = lastSyncTime ?? ""
+                };
+                var serializer = new JavaScriptSerializer();
+                File.WriteAllText(_syncConfigPath, serializer.Serialize(cfg), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        private void SetBusy(bool busy, string statusText, Color color)
+        {
+            _btnTest.Enabled = !busy;
+            _btnUpload.Enabled = !busy;
+            _btnDownload.Enabled = !busy;
+            _lblStatus.ForeColor = color;
+            _lblStatus.Text = statusText;
+        }
+
+        private bool ValidateBasicInputs(bool requireMasterPass)
+        {
+            if (string.IsNullOrWhiteSpace(_txtUrl.Text))
+            {
+                MessageBox.Show(this, "请填写 WebDAV 地址。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+            if (requireMasterPass && string.IsNullOrEmpty(_txtMasterPass.Text))
+            {
+                MessageBox.Show(this, "请填写同步主密码（用于本地 AES-256 加密/解密）。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+            return true;
+        }
+
+        private async void OnTestClick(object sender, EventArgs e)
+        {
+            if (!ValidateBasicInputs(false)) return;
+            string url = _txtUrl.Text.Trim();
+            string user = _txtUser.Text.Trim();
+            string pass = _txtPass.Text;
+
+            SetBusy(true, "正在测试 WebDAV 连接...", Color.FromArgb(37, 99, 235));
+            try
+            {
+                string msg = await Task.Run(() => WebDavClient.TestConnection(url, user, pass));
+                if (IsDisposed) return;
+                SetBusy(false, "✓ " + msg, Color.FromArgb(21, 128, 61));
+            }
+            catch (Exception ex)
+            {
+                if (IsDisposed) return;
+                SetBusy(false, "✗ " + ex.Message, Color.FromArgb(185, 28, 28));
+            }
+        }
+
+        private async void OnUploadClick(object sender, EventArgs e)
+        {
+            if (!ValidateBasicInputs(true)) return;
+            string url = _txtUrl.Text.Trim();
+            string user = _txtUser.Text.Trim();
+            string pass = _txtPass.Text;
+            string masterPass = _txtMasterPass.Text;
+
+            SetBusy(true, "正在打包证书并加密上传...", Color.FromArgb(37, 99, 235));
+            try
+            {
+                var sourceRules = _getRules();
+                var clonedRules = new List<RuleConfig>();
+                var keysMap = new Dictionary<string, string>();
+                var pathToToken = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+                foreach (var r in sourceRules)
+                {
+                    var copy = new RuleConfig
+                    {
+                        id = r.id,
+                        name = r.name,
+                        type = r.type,
+                        listenHost = r.listenHost,
+                        listenPort = r.listenPort,
+                        targetHost = r.targetHost,
+                        targetPort = r.targetPort,
+                        autoStart = r.autoStart,
+                        sshAuthMode = r.sshAuthMode,
+                        sshHost = r.sshHost,
+                        sshPort = r.sshPort,
+                        sshUser = r.sshUser,
+                        sshKeyPath = r.sshKeyPath,
+                        sshPassphrase = r.sshPassphrase,
+                        sshPassword = r.sshPassword
+                    };
+
+                    if (copy.IsSsh && !string.IsNullOrWhiteSpace(copy.sshKeyPath) && File.Exists(copy.sshKeyPath))
+                    {
+                        string fullPath = Path.GetFullPath(copy.sshKeyPath);
+                        string token;
+                        if (!pathToToken.TryGetValue(fullPath, out token))
+                        {
+                            string safeName = Path.GetFileName(fullPath);
+                            token = string.Format("{0}_{1}", copy.id, safeName);
+                            byte[] keyBytes = File.ReadAllBytes(fullPath);
+                            keysMap[token] = Convert.ToBase64String(keyBytes);
+                            pathToToken[fullPath] = token;
+                        }
+                        copy.sshKeyPath = "@sync-key:" + token;
+                    }
+                    clonedRules.Add(copy);
+                }
+
+                var payload = new SyncPayload
+                {
+                    version = 1,
+                    exportedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                    machineName = Environment.MachineName,
+                    rules = clonedRules,
+                    keys = keysMap
+                };
+
+                int keyCount = keysMap.Count;
+                int ruleCount = clonedRules.Count;
+
+                string uploadedUrl = await Task.Run(() =>
+                {
+                    var serializer = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
+                    byte[] plainBytes = Encoding.UTF8.GetBytes(serializer.Serialize(payload));
+                    byte[] encBytes = SyncCrypto.Encrypt(plainBytes, masterPass);
+                    return WebDavClient.Upload(url, user, pass, encBytes);
+                });
+
+                if (IsDisposed) return;
+                string nowStr = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                SaveSyncConfigIfChecked(nowStr);
+                string okMsg = string.Format("✓ 上传成功：{0} 条规则，{1} 个证书文件 ({2})", ruleCount, keyCount, nowStr);
+                SetBusy(false, okMsg, Color.FromArgb(21, 128, 61));
+                _log("sync", string.Format("WebDAV 加密上传成功: {0} 条规则, {1} 个证书 -> {2}", ruleCount, keyCount, uploadedUrl), false);
+            }
+            catch (Exception ex)
+            {
+                if (IsDisposed) return;
+                SetBusy(false, "✗ " + ex.Message, Color.FromArgb(185, 28, 28));
+                _log("sync", "WebDAV 上传失败: " + ex.Message, true);
+            }
+        }
+
+        private async void OnDownloadClick(object sender, EventArgs e)
+        {
+            if (!ValidateBasicInputs(true)) return;
+            string url = _txtUrl.Text.Trim();
+            string user = _txtUser.Text.Trim();
+            string pass = _txtPass.Text;
+            string masterPass = _txtMasterPass.Text;
+
+            SetBusy(true, "正在从云端下载并解密...", Color.FromArgb(37, 99, 235));
+            try
+            {
+                SyncPayload payload = await Task.Run(() =>
+                {
+                    byte[] encBytes = WebDavClient.Download(url, user, pass);
+                    byte[] plainBytes = SyncCrypto.Decrypt(encBytes, masterPass);
+                    string json = Encoding.UTF8.GetString(plainBytes);
+                    var serializer = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
+                    return serializer.Deserialize<SyncPayload>(json);
+                });
+
+                if (IsDisposed) return;
+                if (payload == null || payload.rules == null)
+                {
+                    SetBusy(false, "✗ 云端备份数据为空。", Color.FromArgb(185, 28, 28));
+                    return;
+                }
+
+                int keyCount = payload.keys != null ? payload.keys.Count : 0;
+                var choice = MessageBox.Show(
+                    this,
+                    string.Format("解密成功！来源机器：{0}（{1}）\r\n包含 {2} 条规则，{3} 个证书文件。\r\n\r\n点击「是」追加合并到现有规则，点击「否」替换清空现有规则。",
+                        payload.machineName ?? "未知", payload.exportedAt ?? "", payload.rules.Count, keyCount),
+                    "确认还原云端配置",
+                    MessageBoxButtons.YesNoCancel,
+                    MessageBoxIcon.Question);
+
+                if (choice == DialogResult.Cancel)
+                {
+                    SetBusy(false, "已取消还原。", Color.FromArgb(71, 85, 105));
+                    return;
+                }
+
+                // Restore SSH key files into local keys\ folder with strict OpenSSH permissions
+                var restoredKeyPaths = new Dictionary<string, string>();
+                if (payload.keys != null && payload.keys.Count > 0)
+                {
+                    if (!Directory.Exists(_keysDir))
+                    {
+                        Directory.CreateDirectory(_keysDir);
+                    }
+                    foreach (var kv in payload.keys)
+                    {
+                        string safeFileName = Path.GetFileName(kv.Key);
+                        if (string.IsNullOrEmpty(safeFileName)) continue;
+                        string destPath = Path.Combine(_keysDir, safeFileName);
+                        byte[] keyBytes = Convert.FromBase64String(kv.Value);
+                        File.WriteAllBytes(destPath, keyBytes);
+                        ApplyStrictKeyPermissions(destPath);
+                        restoredKeyPaths[kv.Key] = destPath;
+                    }
+                }
+
+                foreach (var r in payload.rules)
+                {
+                    if (r.IsSsh && !string.IsNullOrEmpty(r.sshKeyPath) && r.sshKeyPath.StartsWith("@sync-key:"))
+                    {
+                        string token = r.sshKeyPath.Substring("@sync-key:".Length);
+                        string localPath;
+                        if (restoredKeyPaths.TryGetValue(token, out localPath))
+                        {
+                            r.sshKeyPath = localPath;
+                        }
+                    }
+                }
+
+                bool replaceAll = (choice == DialogResult.No);
+                _applyRules(payload.rules, replaceAll);
+
+                string nowStr = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                SaveSyncConfigIfChecked(nowStr);
+                string okMsg = string.Format("✓ 还原成功：{0} 条规则，{1} 个证书已释放至 keys 目录", payload.rules.Count, restoredKeyPaths.Count);
+                SetBusy(false, okMsg, Color.FromArgb(21, 128, 61));
+                _log("sync", okMsg, false);
+            }
+            catch (Exception ex)
+            {
+                if (IsDisposed) return;
+                SetBusy(false, "✗ " + ex.Message, Color.FromArgb(185, 28, 28));
+                _log("sync", "WebDAV 拉取失败: " + ex.Message, true);
+            }
+        }
+
+        private static void ApplyStrictKeyPermissions(string filePath)
+        {
+            try
+            {
+                var identity = WindowsIdentity.GetCurrent();
+                if (identity == null || identity.User == null) return;
+                var sec = File.GetAccessControl(filePath);
+                sec.SetAccessRuleProtection(true, false);
+                foreach (FileSystemAccessRule rule in sec.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+                {
+                    sec.RemoveAccessRule(rule);
+                }
+                sec.AddAccessRule(new FileSystemAccessRule(
+                    identity.User,
+                    FileSystemRights.FullControl,
+                    AccessControlType.Allow));
+                File.SetAccessControl(filePath, sec);
+            }
+            catch
+            {
+                // Non-fatal on filesystems without NTFS ACLs
+            }
+        }
+    }
+
     public class MainForm : Form
     {
         private readonly string _configPath;
@@ -2123,6 +2995,9 @@ namespace PortForwardManager
             var btnEnvCheck = CreateButton("环境检测", Color.FromArgb(241, 245, 249), Color.FromArgb(30, 41, 59));
             btnEnvCheck.Click += delegate { ShowEnvCheckDialog(null); };
 
+            var btnSync = CreateButton("云同步", Color.FromArgb(239, 246, 255), Color.FromArgb(29, 78, 216));
+            btnSync.Click += delegate { ShowWebDavSyncDialog(); };
+
             leftFlow.Controls.Add(btnAdd);
             leftFlow.Controls.Add(btnEdit);
             leftFlow.Controls.Add(btnDelete);
@@ -2136,6 +3011,7 @@ namespace PortForwardManager
             leftFlow.Controls.Add(new Panel { Width = 8, Height = 1 });
             leftFlow.Controls.Add(btnExport);
             leftFlow.Controls.Add(btnImport);
+            leftFlow.Controls.Add(btnSync);
             leftFlow.Controls.Add(btnEnvCheck);
 
             _chkAutostart = new CheckBox
@@ -2349,6 +3225,7 @@ namespace PortForwardManager
             trayMenu.Items.Add("全部启动", null, delegate { StartAllRules(); });
             trayMenu.Items.Add("全部停止", null, delegate { StopAllRules(); });
             trayMenu.Items.Add(_trayAutostartItem);
+            trayMenu.Items.Add("云同步 (WebDAV)", null, delegate { RestoreWindow(); ShowWebDavSyncDialog(); });
             trayMenu.Items.Add("环境检测", null, delegate { RestoreWindow(); ShowEnvCheckDialog(null); });
             trayMenu.Items.Add(new ToolStripSeparator());
             trayMenu.Items.Add("退出程序", null, delegate { ExitApplication(); });
@@ -2412,6 +3289,56 @@ namespace PortForwardManager
         private void ShowEnvCheckDialog(List<DepCheckResult> prechecked)
         {
             using (var dlg = new EnvCheckDialog(prechecked))
+            {
+                dlg.ShowDialog(this);
+            }
+        }
+
+        private void ShowWebDavSyncDialog()
+        {
+            Func<List<RuleConfig>> getRules = delegate
+            {
+                var list = new List<RuleConfig>();
+                foreach (var inst in _instances)
+                {
+                    list.Add(inst.Rule);
+                }
+                return list;
+            };
+
+            Action<List<RuleConfig>, bool> applyRules = delegate(List<RuleConfig> incoming, bool replaceAll)
+            {
+                if (replaceAll)
+                {
+                    foreach (var inst in _instances)
+                    {
+                        inst.Stop();
+                    }
+                    _instances.Clear();
+                }
+
+                var existingIds = new HashSet<string>();
+                foreach (var inst in _instances) existingIds.Add(inst.Rule.id);
+
+                foreach (var r in incoming)
+                {
+                    if (string.IsNullOrEmpty(r.id) || existingIds.Contains(r.id))
+                    {
+                        r.id = "rule-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                    }
+                    if (string.IsNullOrEmpty(r.type)) r.type = "tcp";
+                    if (string.IsNullOrEmpty(r.listenHost)) r.listenHost = "0.0.0.0";
+                    if (string.IsNullOrEmpty(r.targetHost)) r.targetHost = "127.0.0.1";
+                    if (r.sshPort <= 0) r.sshPort = 22;
+                    existingIds.Add(r.id);
+                    _instances.Add(new ForwarderInstance(r, AppendLog));
+                }
+
+                SaveRules();
+                RebuildGrid();
+            };
+
+            using (var dlg = new WebDavSyncDialog(getRules, applyRules, AppendLog))
             {
                 dlg.ShowDialog(this);
             }

@@ -1,6 +1,8 @@
-# Local forwarding rules (may contain SSH hosts/passwords/passphrases)
+# Local forwarding rules & cloud sync credentials (may contain SSH hosts/passwords/passphrases/keys)
 rules.json
 rules.json.tmp
+sync.json
+keys/
 port-forward-rules-*.json
 
 # Logs & temporary files
