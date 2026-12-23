@@ -9,3 +9,4 @@ port-forward-rules-*.json
 *.log
 *.pid
 *.tmp
+.DS_Store
