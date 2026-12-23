@@ -98,6 +98,13 @@ public enum EnvironmentChecker {
         proc.standardError = errPipe
         proc.standardInput = FileHandle.nullDevice
 
+        defer {
+            try? outPipe.fileHandleForReading.close()
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForWriting.close()
+        }
+
         do {
             try proc.run()
             let sem = DispatchSemaphore(value: 0)

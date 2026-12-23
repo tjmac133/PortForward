@@ -30,13 +30,13 @@ public final class MainWindowController: NSObject, NSWindowDelegate, NSTableView
         self.singleInstance = singleInstance
 
         let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1140, height: 660),
+            contentRect: NSRect(x: 0, y: 0, width: 1220, height: 660),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         w.title = "端口转发管理器"
-        w.minSize = NSSize(width: 960, height: 520)
+        w.minSize = NSSize(width: 1060, height: 520)
         w.backgroundColor = UITheme.slateBg
         w.appearance = NSAppearance(named: .aqua)
         self.window = w
@@ -141,6 +141,8 @@ public final class MainWindowController: NSObject, NSWindowDelegate, NSTableView
         addBtn("全部启动", bg: UITheme.slateLight, fg: UITheme.greenText, action: #selector(onStartAll))
         addBtn("全部停止", bg: UITheme.slateLight, fg: UITheme.redText, action: #selector(onStopAll))
         addGap()
+        addBtn("连接管理", bg: UITheme.primaryBlueSoft, fg: UITheme.primaryBlueText, action: #selector(onShowConnections))
+        addGap()
         addBtn("导出规则", bg: UITheme.slateLight, fg: UITheme.slateText, action: #selector(onExportRules))
         addBtn("导入规则", bg: UITheme.slateLight, fg: UITheme.slateText, action: #selector(onImportRules))
         addBtn("云同步", bg: UITheme.primaryBlueSoft, fg: UITheme.primaryBlueText, action: #selector(onCloudSync))
@@ -208,6 +210,9 @@ public final class MainWindowController: NSObject, NSWindowDelegate, NSTableView
         rowMenu.addItem(NSMenuItem(title: "启动", action: #selector(onContextStart), keyEquivalent: ""))
         rowMenu.addItem(NSMenuItem(title: "停止", action: #selector(onContextStop), keyEquivalent: ""))
         rowMenu.addItem(NSMenuItem(title: "重启", action: #selector(onContextRestart), keyEquivalent: ""))
+        rowMenu.addItem(.separator())
+        rowMenu.addItem(NSMenuItem(title: "查看活跃连接...", action: #selector(onContextViewConnections), keyEquivalent: ""))
+        rowMenu.addItem(NSMenuItem(title: "断开该规则全部连接", action: #selector(onContextCloseAllConnections), keyEquivalent: ""))
         rowMenu.addItem(.separator())
         rowMenu.addItem(NSMenuItem(title: "编辑规则", action: #selector(onContextEdit), keyEquivalent: ""))
         rowMenu.addItem(NSMenuItem(title: "切换开机自启", action: #selector(onContextToggleAuto), keyEquivalent: ""))
@@ -353,6 +358,10 @@ public final class MainWindowController: NSObject, NSWindowDelegate, NSTableView
         stopAllItem.target = self
         menu.addItem(stopAllItem)
 
+        let connItem = NSMenuItem(title: "连接管理（查看/断开）", action: #selector(onTrayConnections), keyEquivalent: "")
+        connItem.target = self
+        menu.addItem(connItem)
+
         trayAutostartItem = NSMenuItem(title: "macOS 开机自启", action: #selector(onTrayToggleAutostart), keyEquivalent: "")
         trayAutostartItem.target = self
         menu.addItem(trayAutostartItem)
@@ -431,6 +440,11 @@ public final class MainWindowController: NSObject, NSWindowDelegate, NSTableView
     @objc private func onTraySync() {
         restoreWindow()
         showWebDavSyncDialog()
+    }
+
+    @objc private func onTrayConnections() {
+        restoreWindow()
+        showConnectionsDialog(initialRuleId: nil)
     }
 
     @objc private func onTrayEnvCheck() {
@@ -649,6 +663,36 @@ public final class MainWindowController: NSObject, NSWindowDelegate, NSTableView
 
     @objc private func onStopAll() {
         for inst in instances { inst.stop() }
+        refreshGridAndLogs()
+    }
+
+    @objc private func onShowConnections() {
+        showConnectionsDialog(initialRuleId: nil)
+    }
+
+    @objc private func onContextViewConnections() {
+        let inst = selectedInstance(preferClickedRow: true)
+        showConnectionsDialog(initialRuleId: inst?.rule.id)
+    }
+
+    @objc private func onContextCloseAllConnections() {
+        guard let inst = selectedInstance(preferClickedRow: true) else { return }
+        if inst.rule.isSsh {
+            let alert = NSAlert()
+            alert.messageText = "断开 SSH 隧道连接"
+            alert.informativeText = "将重置 SSH 隧道「\(inst.rule.name)」以断开其全部活动连接并自动重连，确定继续吗？"
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "确定")
+            alert.addButton(withTitle: "取消")
+            if alert.runModal() != .alertFirstButtonReturn { return }
+        }
+        inst.closeAllConnections()
+        refreshGridAndLogs()
+    }
+
+    private func showConnectionsDialog(initialRuleId: String?) {
+        let dlg = ConnectionsDialog(getInstances: { [weak self] in self?.instances ?? [] }, initialRuleId: initialRuleId)
+        dlg.runModal()
         refreshGridAndLogs()
     }
 
@@ -873,7 +917,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate, NSTableView
                 tf.stringValue = "\(inst.rule.targetHost):\(inst.rule.targetPort)"
             }
         case "colActive":
-            tf.stringValue = inst.rule.isSsh ? "-" : String(inst.activeConnections)
+            tf.stringValue = String(inst.activeConnections)
         case "colTotal":
             tf.stringValue = inst.rule.isSsh ? "-" : String(inst.totalConnections)
         case "colTraffic":
@@ -899,6 +943,9 @@ public final class MainWindowController: NSObject, NSWindowDelegate, NSTableView
     }
 
     private func refreshGridAndLogs() {
+        for inst in instances where inst.rule.isSsh && inst.status == .running {
+            inst.refreshSshConnectionsAsync()
+        }
         let sel = tableView.selectedRow
         tableView.reloadData()
         if sel >= 0 && sel < instances.count {

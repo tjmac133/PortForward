@@ -11,7 +11,8 @@
 ## 核心功能
 
 - **多规则独立管理**：同时管理多条端口转发规则，支持单条 **启动 / 停止 / 重启 / 编辑 / 删除**，也支持 **全部启动 / 全部停止**。
-- **本地 TCP 转发**：Windows 基于 .NET 异步 Socket、macOS 基于原生 POSIX Socket（均启用 `TCP_NODELAY`），实时统计活跃连接数、累计连接数与上下行流量。
+- **活跃连接查看与断开管理**：主表格与状态栏实时展示每条规则（含 TCP 与 SSH 隧道）及全局的活跃连接数；点击工具栏 **连接管理**（或右键规则选择 **查看活跃连接 / 断开该规则全部连接**），可按规则筛选查看每条活跃连接的来源地址、目标地址、状态、连接时长与单连接上下行流量，支持多选 **单条断开** 或 **一键断开全部连接**（TCP 规则不断开监听端口，SSH 规则支持一键重置隧道断开活动连接）。
+- **本地 TCP 转发**：Windows 基于 .NET 异步 Socket、macOS 基于原生 `kqueue` 非阻塞事件驱动 Socket（均启用 `TCP_NODELAY` 与 `SO_KEEPALIVE`，内置半关闭超时与连接超时防泄漏），实时统计活跃连接数、累计连接数与上下行流量。
 - **SSH 隧道转发**：调用系统内置 OpenSSH（Windows `ssh.exe` / macOS `/usr/bin/ssh`）将远程服务器端口映射到本地，支持心跳保活与断线 5 秒自动重连，提供三种认证模式：
   1. **账号 + 密码**：使用 SSH 用户名与登录密码。
   2. **证书认证**：使用证书/私钥文件（留空则自动使用 `~/.ssh` 默认密钥或 `ssh-agent`），**通行短语可选**。
@@ -128,6 +129,9 @@
   ./build-mac.sh
   ```
   脚本会自动检测本机芯片架构（M1/Apple Silicon 编译为原生 `arm64`），使用系统自带 `swiftc` 重新编译并打包生成 `PortForwardManager.app`（含应用图标与本地自签名）。
+
+### GitHub Actions 自动构建
+- 仓库已配置 [build.yml](.github/workflows/build.yml)：每次推送代码到 `master` 或在 GitHub Actions 页面手动触发，会自动在 `windows-latest`（官方 `csc.exe`）与 `macos-14`（Apple Silicon `arm64`）上分别编译并产出 `PortForwardManager-Windows`（`PortForwardManager.exe`）和 `PortForwardManager-macOS-arm64`（`PortForwardManager-macOS-arm64.zip`）构建产物；推送 `v*` 标签时还会自动创建 GitHub Release 并附带双平台安装包。
 
 ---
 

@@ -26,6 +26,220 @@ namespace PortForwardManager
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         internal static extern bool DestroyIcon(IntPtr handle);
+
+        internal const int AF_INET = 2;
+        internal const int AF_INET6 = 23;
+        internal const int TCP_TABLE_OWNER_PID_CONNECTIONS = 4;
+        internal const uint MIB_TCP_STATE_ESTAB = 5;
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct MIB_TCPROW_OWNER_PID
+        {
+            public uint state;
+            public uint localAddr;
+            public uint localPort;
+            public uint remoteAddr;
+            public uint remotePort;
+            public uint owningPid;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct MIB_TCP6ROW_OWNER_PID
+        {
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
+            public byte[] localAddr;
+            public uint localScopeId;
+            public uint localPort;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
+            public byte[] remoteAddr;
+            public uint remoteScopeId;
+            public uint remotePort;
+            public uint state;
+            public uint owningPid;
+        }
+
+        [DllImport("iphlpapi.dll", SetLastError = true)]
+        internal static extern uint GetExtendedTcpTable(
+            IntPtr pTcpTable,
+            ref int dwOutBufLen,
+            bool sort,
+            int ipVersion,
+            int tblClass,
+            uint reserved);
+
+        internal static int NetworkPortToHost(uint netPort)
+        {
+            return ((int)(netPort & 0xFF) << 8) | ((int)((netPort >> 8) & 0xFF));
+        }
+
+        internal static List<ConnectionSnapshot> QueryProcessEstablishedConnections(int pid, RuleConfig rule)
+        {
+            var result = new List<ConnectionSnapshot>();
+            if (pid <= 0 || rule == null) return result;
+
+            long seq = 1;
+            DateTime now = DateTime.Now;
+            string targetDesc = string.Format("{0}:{1} (经由 {2})", rule.targetHost, rule.targetPort, rule.sshHost ?? "");
+
+            // IPv4 connections
+            QueryTcpTableV4(pid, rule, targetDesc, now, ref seq, result);
+            // IPv6 connections
+            QueryTcpTableV6(pid, rule, targetDesc, now, ref seq, result);
+
+            return result;
+        }
+
+        private static void QueryTcpTableV4(int pid, RuleConfig rule, string targetDesc, DateTime now, ref long seq, List<ConnectionSnapshot> result)
+        {
+            int buffSize = 0;
+            GetExtendedTcpTable(IntPtr.Zero, ref buffSize, false, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+            if (buffSize <= 0) return;
+
+            IntPtr buffPtr = Marshal.AllocHGlobal(buffSize);
+            try
+            {
+                uint ret = GetExtendedTcpTable(buffPtr, ref buffSize, false, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+                if (ret != 0) return;
+
+                int rowCount = Marshal.ReadInt32(buffPtr);
+                IntPtr rowPtr = new IntPtr(buffPtr.ToInt64() + Marshal.SizeOf(typeof(uint)));
+                int rowSize = Marshal.SizeOf(typeof(MIB_TCPROW_OWNER_PID));
+
+                for (int i = 0; i < rowCount; i++)
+                {
+                    var row = (MIB_TCPROW_OWNER_PID)Marshal.PtrToStructure(rowPtr, typeof(MIB_TCPROW_OWNER_PID));
+                    rowPtr = new IntPtr(rowPtr.ToInt64() + rowSize);
+
+                    if ((int)row.owningPid != pid) continue;
+                    if (row.state != MIB_TCP_STATE_ESTAB) continue;
+
+                    int localPort = NetworkPortToHost(row.localPort);
+                    if (localPort != rule.listenPort) continue;
+
+                    int remotePort = NetworkPortToHost(row.remotePort);
+                    var remoteIp = new IPAddress(row.remoteAddr);
+                    result.Add(new ConnectionSnapshot
+                    {
+                        Id = seq++,
+                        RuleId = rule.id,
+                        RuleName = rule.name,
+                        IsSsh = true,
+                        ClientAddress = string.Format("{0}:{1}", remoteIp.ToString(), remotePort),
+                        TargetAddress = targetDesc,
+                        State = "SSH 已建立",
+                        ConnectedAt = now,
+                        BytesIn = 0,
+                        BytesOut = 0,
+                        CanCloseIndividually = false
+                    });
+                }
+            }
+            catch
+            {
+                // Ignore transient IP helper errors
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffPtr);
+            }
+        }
+
+        private static void QueryTcpTableV6(int pid, RuleConfig rule, string targetDesc, DateTime now, ref long seq, List<ConnectionSnapshot> result)
+        {
+            int buffSize = 0;
+            GetExtendedTcpTable(IntPtr.Zero, ref buffSize, false, AF_INET6, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+            if (buffSize <= 0) return;
+
+            IntPtr buffPtr = Marshal.AllocHGlobal(buffSize);
+            try
+            {
+                uint ret = GetExtendedTcpTable(buffPtr, ref buffSize, false, AF_INET6, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+                if (ret != 0) return;
+
+                int rowCount = Marshal.ReadInt32(buffPtr);
+                IntPtr rowPtr = new IntPtr(buffPtr.ToInt64() + Marshal.SizeOf(typeof(uint)));
+                int rowSize = Marshal.SizeOf(typeof(MIB_TCP6ROW_OWNER_PID));
+
+                for (int i = 0; i < rowCount; i++)
+                {
+                    var row = (MIB_TCP6ROW_OWNER_PID)Marshal.PtrToStructure(rowPtr, typeof(MIB_TCP6ROW_OWNER_PID));
+                    rowPtr = new IntPtr(rowPtr.ToInt64() + rowSize);
+
+                    if ((int)row.owningPid != pid) continue;
+                    if (row.state != MIB_TCP_STATE_ESTAB) continue;
+
+                    int localPort = NetworkPortToHost(row.localPort);
+                    if (localPort != rule.listenPort) continue;
+
+                    int remotePort = NetworkPortToHost(row.remotePort);
+                    var remoteIp = new IPAddress(row.remoteAddr);
+                    result.Add(new ConnectionSnapshot
+                    {
+                        Id = seq++,
+                        RuleId = rule.id,
+                        RuleName = rule.name,
+                        IsSsh = true,
+                        ClientAddress = string.Format("[{0}]:{1}", remoteIp.ToString(), remotePort),
+                        TargetAddress = targetDesc,
+                        State = "SSH 已建立",
+                        ConnectedAt = now,
+                        BytesIn = 0,
+                        BytesOut = 0,
+                        CanCloseIndividually = false
+                    });
+                }
+            }
+            catch
+            {
+                // Ignore transient IP helper errors
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffPtr);
+            }
+        }
+    }
+
+    public class ConnectionSnapshot
+    {
+        public long Id { get; set; }
+        public string RuleId { get; set; }
+        public string RuleName { get; set; }
+        public bool IsSsh { get; set; }
+        public string ClientAddress { get; set; }
+        public string TargetAddress { get; set; }
+        public string State { get; set; }
+        public DateTime ConnectedAt { get; set; }
+        public long BytesIn { get; set; }
+        public long BytesOut { get; set; }
+        public bool CanCloseIndividually { get; set; }
+    }
+
+    internal class TrackedConnection
+    {
+        public long Id;
+        public string ClientAddress;
+        public string TargetAddress;
+        public DateTime ConnectedAt;
+        public TcpClient Client;
+        public TcpClient Target;
+        public CancellationTokenSource Cts;
+        public volatile bool IsConnected;
+        private long _bytesIn;
+        private long _bytesOut;
+
+        public long BytesIn { get { return Interlocked.Read(ref _bytesIn); } }
+        public long BytesOut { get { return Interlocked.Read(ref _bytesOut); } }
+
+        public void AddBytesIn(long n) { Interlocked.Add(ref _bytesIn, n); }
+        public void AddBytesOut(long n) { Interlocked.Add(ref _bytesOut, n); }
+
+        public void Close()
+        {
+            try { if (Cts != null) Cts.Cancel(); } catch { }
+            try { if (Client != null) Client.Close(); } catch { }
+            try { if (Target != null) Target.Close(); } catch { }
+        }
     }
 
     public class RuleConfig
@@ -82,7 +296,10 @@ namespace PortForwardManager
         public RuleConfig Rule { get; set; }
         public RuleStatus Status { get; private set; }
         public string LastError { get; private set; }
-        public int ActiveConnections { get { return Volatile.Read(ref _activeConnections); } }
+        public int ActiveConnections
+        {
+            get { return Rule.IsSsh ? Volatile.Read(ref _sshActiveCount) : Volatile.Read(ref _activeConnections); }
+        }
         public long TotalConnections { get { return Interlocked.Read(ref _totalConnections); } }
         public long BytesIn { get { return Interlocked.Read(ref _bytesIn); } }
         public long BytesOut { get { return Interlocked.Read(ref _bytesOut); } }
@@ -92,8 +309,10 @@ namespace PortForwardManager
         private string _askpassFile;
         private CancellationTokenSource _cts;
         private readonly object _lock = new object();
-        private readonly HashSet<TcpClient> _clients = new HashSet<TcpClient>();
+        private readonly Dictionary<long, TrackedConnection> _connections = new Dictionary<long, TrackedConnection>();
+        private long _nextConnId;
         private int _activeConnections;
+        private int _sshActiveCount;
         private long _totalConnections;
         private long _bytesIn;
         private long _bytesOut;
@@ -274,7 +493,7 @@ namespace PortForwardManager
                         UseShellExecute = false,
                         CreateNoWindow = true,
                         RedirectStandardError = true,
-                        RedirectStandardOutput = true
+                        RedirectStandardOutput = false
                     };
 
                     if (useAskpass)
@@ -391,7 +610,7 @@ namespace PortForwardManager
             Process sshToKill;
             string askpassToDelete;
             CancellationTokenSource ctsToCancel;
-            List<TcpClient> clientsToClose;
+            List<TrackedConnection> connsToClose;
             bool wasActive;
 
             lock (_lock)
@@ -405,10 +624,11 @@ namespace PortForwardManager
                 _sshProcess = null;
                 _askpassFile = null;
                 _cts = null;
-                clientsToClose = new List<TcpClient>(_clients);
-                _clients.Clear();
+                connsToClose = new List<TrackedConnection>(_connections.Values);
+                _connections.Clear();
                 Status = RuleStatus.Stopped;
                 Interlocked.Exchange(ref _activeConnections, 0);
+                Interlocked.Exchange(ref _sshActiveCount, 0);
             }
 
             if (ctsToCancel != null)
@@ -439,10 +659,133 @@ namespace PortForwardManager
                     Rule.IsSsh ? "SSH 隧道" : "转发", Rule.listenHost, Rule.listenPort), false);
             }
 
-            foreach (var client in clientsToClose)
+            foreach (var conn in connsToClose)
             {
-                try { client.Close(); } catch { }
+                conn.Close();
             }
+        }
+
+        public List<ConnectionSnapshot> GetActiveConnections()
+        {
+            if (Rule.IsSsh)
+            {
+                int pid = 0;
+                lock (_lock)
+                {
+                    if (Status == RuleStatus.Running && _sshProcess != null)
+                    {
+                        try
+                        {
+                            if (!_sshProcess.HasExited) pid = _sshProcess.Id;
+                        }
+                        catch { }
+                    }
+                }
+                var sshList = NativeMethods.QueryProcessEstablishedConnections(pid, Rule);
+                Interlocked.Exchange(ref _sshActiveCount, sshList.Count);
+                return sshList;
+            }
+
+            var list = new List<ConnectionSnapshot>();
+            lock (_lock)
+            {
+                foreach (var conn in _connections.Values)
+                {
+                    list.Add(new ConnectionSnapshot
+                    {
+                        Id = conn.Id,
+                        RuleId = Rule.id,
+                        RuleName = Rule.name,
+                        IsSsh = false,
+                        ClientAddress = conn.ClientAddress,
+                        TargetAddress = conn.TargetAddress,
+                        State = conn.IsConnected ? "已连接" : "连接中",
+                        ConnectedAt = conn.ConnectedAt,
+                        BytesIn = conn.BytesIn,
+                        BytesOut = conn.BytesOut,
+                        CanCloseIndividually = true
+                    });
+                }
+            }
+            list.Sort(delegate(ConnectionSnapshot a, ConnectionSnapshot b) { return a.Id.CompareTo(b.Id); });
+            return list;
+        }
+
+        public void RefreshSshConnectionCount()
+        {
+            if (!Rule.IsSsh) return;
+            int pid = 0;
+            lock (_lock)
+            {
+                if (Status == RuleStatus.Running && _sshProcess != null)
+                {
+                    try
+                    {
+                        if (!_sshProcess.HasExited) pid = _sshProcess.Id;
+                    }
+                    catch { }
+                }
+            }
+            if (pid <= 0)
+            {
+                Interlocked.Exchange(ref _sshActiveCount, 0);
+                return;
+            }
+            var sshList = NativeMethods.QueryProcessEstablishedConnections(pid, Rule);
+            Interlocked.Exchange(ref _sshActiveCount, sshList.Count);
+        }
+
+        public bool CloseConnection(long connId)
+        {
+            if (Rule.IsSsh) return false;
+            TrackedConnection conn = null;
+            lock (_lock)
+            {
+                _connections.TryGetValue(connId, out conn);
+            }
+            if (conn != null)
+            {
+                conn.Close();
+                _log(Rule.id, string.Format("已手动断开连接 #{0} ({1})", conn.Id, conn.ClientAddress), false);
+                return true;
+            }
+            return false;
+        }
+
+        public int CloseAllConnections()
+        {
+            if (Rule.IsSsh)
+            {
+                bool wasRunning;
+                int count;
+                lock (_lock)
+                {
+                    wasRunning = (Status == RuleStatus.Running);
+                    count = Volatile.Read(ref _sshActiveCount);
+                }
+                if (wasRunning)
+                {
+                    _log(Rule.id, "正在重置 SSH 隧道以断开全部活动连接...", false);
+                    Stop();
+                    Start();
+                }
+                return count;
+            }
+
+            List<TrackedConnection> connsToClose;
+            lock (_lock)
+            {
+                connsToClose = new List<TrackedConnection>(_connections.Values);
+            }
+            foreach (var conn in connsToClose)
+            {
+                conn.Close();
+            }
+            if (connsToClose.Count > 0)
+            {
+                _log(Rule.id, string.Format("已手动断开全部 {0} 条活跃连接（监听保持运行）", connsToClose.Count), false);
+            }
+            return connsToClose.Count;
         }
 
         private async Task AcceptLoopAsync(TcpListener listener, CancellationToken token)
@@ -487,9 +830,30 @@ namespace PortForwardManager
             }
         }
 
+        private static void ConfigureSocketKeepAlive(Socket socket)
+        {
+            if (socket == null) return;
+            try
+            {
+                socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+                // Windows tcp_keepalive: on=1, keepalivetime=60000ms (60s), keepaliveinterval=10000ms (10s)
+                var keepAlive = new byte[12];
+                BitConverter.GetBytes((uint)1).CopyTo(keepAlive, 0);
+                BitConverter.GetBytes((uint)60000).CopyTo(keepAlive, 4);
+                BitConverter.GetBytes((uint)10000).CopyTo(keepAlive, 8);
+                socket.IOControl(IOControlCode.KeepAliveValues, keepAlive, null);
+            }
+            catch
+            {
+                // Non-fatal
+            }
+        }
+
         private async Task HandleClientAsync(TcpClient client, CancellationToken token)
         {
             TcpClient target = null;
+            TrackedConnection tracked = null;
+            CancellationTokenSource connCts = null;
             string remoteAddr = "unknown";
             try
             {
@@ -499,8 +863,12 @@ namespace PortForwardManager
                 }
 
                 client.NoDelay = true;
+                ConfigureSocketKeepAlive(client.Client);
                 target = new TcpClient();
                 target.NoDelay = true;
+                ConfigureSocketKeepAlive(target.Client);
+
+                connCts = CancellationTokenSource.CreateLinkedTokenSource(token);
 
                 lock (_lock)
                 {
@@ -510,26 +878,53 @@ namespace PortForwardManager
                         try { target.Close(); } catch { }
                         return;
                     }
-                    _clients.Add(client);
-                    _clients.Add(target);
+                    _nextConnId++;
+                    tracked = new TrackedConnection
+                    {
+                        Id = _nextConnId,
+                        ClientAddress = remoteAddr,
+                        TargetAddress = string.Format("{0}:{1}", Rule.targetHost, Rule.targetPort),
+                        ConnectedAt = DateTime.Now,
+                        Client = client,
+                        Target = target,
+                        Cts = connCts,
+                        IsConnected = false
+                    };
+                    _connections[tracked.Id] = tracked;
                 }
 
                 Interlocked.Increment(ref _activeConnections);
                 Interlocked.Increment(ref _totalConnections);
 
-                await target.ConnectAsync(Rule.targetHost, Rule.targetPort).ConfigureAwait(false);
+                var connectTask = target.ConnectAsync(Rule.targetHost, Rule.targetPort);
+                var timeoutTask = Task.Delay(10000, connCts.Token);
+                var finished = await Task.WhenAny(connectTask, timeoutTask).ConfigureAwait(false);
+                if (finished != connectTask)
+                {
+                    // Observe late exception if connectTask faults after timeout/cancel
+                    var ignored = connectTask.ContinueWith(delegate(Task t) { var _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                    if (!connCts.IsCancellationRequested)
+                    {
+                        _log(Rule.id, string.Format("[{0}] 转发连接超时 ({1}:{2})", remoteAddr, Rule.targetHost, Rule.targetPort), true);
+                    }
+                    return;
+                }
+                await connectTask.ConfigureAwait(false);
+                tracked.IsConnected = true;
 
                 using (var clientStream = client.GetStream())
                 using (var targetStream = target.GetStream())
                 {
-                    var t1 = PumpAsync(clientStream, targetStream, true, token);
-                    var t2 = PumpAsync(targetStream, clientStream, false, token);
+                    var t1 = PumpAsync(clientStream, targetStream, true, tracked, connCts.Token);
+                    var t2 = PumpAsync(targetStream, clientStream, false, tracked, connCts.Token);
                     await Task.WhenAny(t1, t2).ConfigureAwait(false);
+                    try { connCts.Cancel(); } catch { }
                 }
             }
             catch (Exception ex)
             {
-                if (!token.IsCancellationRequested && !(ex is ObjectDisposedException))
+                bool manuallyClosed = (connCts != null && connCts.IsCancellationRequested);
+                if (!token.IsCancellationRequested && !manuallyClosed && !(ex is ObjectDisposedException))
                 {
                     var sockEx = ex as SocketException;
                     if (sockEx == null || sockEx.SocketErrorCode != SocketError.ConnectionReset)
@@ -541,14 +936,22 @@ namespace PortForwardManager
             }
             finally
             {
-                lock (_lock)
+                if (tracked != null)
                 {
-                    _clients.Remove(client);
-                    if (target != null) _clients.Remove(target);
+                    bool removed = false;
+                    lock (_lock)
+                    {
+                        removed = _connections.Remove(tracked.Id);
+                    }
+                    if (removed && Volatile.Read(ref _activeConnections) > 0)
+                    {
+                        Interlocked.Decrement(ref _activeConnections);
+                    }
                 }
-                if (Volatile.Read(ref _activeConnections) > 0)
+                if (connCts != null)
                 {
-                    Interlocked.Decrement(ref _activeConnections);
+                    try { connCts.Cancel(); } catch { }
+                    try { connCts.Dispose(); } catch { }
                 }
                 try { client.Close(); } catch { }
                 if (target != null)
@@ -558,7 +961,7 @@ namespace PortForwardManager
             }
         }
 
-        private async Task PumpAsync(NetworkStream src, NetworkStream dst, bool isInbound, CancellationToken token)
+        private async Task PumpAsync(NetworkStream src, NetworkStream dst, bool isInbound, TrackedConnection tracked, CancellationToken token)
         {
             var buffer = new byte[16384];
             try
@@ -571,10 +974,12 @@ namespace PortForwardManager
                     if (isInbound)
                     {
                         Interlocked.Add(ref _bytesIn, read);
+                        if (tracked != null) tracked.AddBytesIn(read);
                     }
                     else
                     {
                         Interlocked.Add(ref _bytesOut, read);
+                        if (tracked != null) tracked.AddBytesOut(read);
                     }
                 }
             }
@@ -2889,6 +3294,441 @@ namespace PortForwardManager
         }
     }
 
+    public class ConnectionsDialog : Form
+    {
+        private readonly Func<List<ForwarderInstance>> _getInstances;
+        private string _selectedRuleId;
+        private readonly List<string> _dropdownRuleIds = new List<string>();
+        private List<ConnectionSnapshot> _connections = new List<ConnectionSnapshot>();
+
+        private readonly ComboBox _cmbFilter;
+        private readonly Button _btnRefresh;
+        private readonly Button _btnCloseSelected;
+        private readonly Button _btnCloseAll;
+        private readonly DataGridView _grid;
+        private readonly Label _lblSummary;
+        private readonly System.Windows.Forms.Timer _refreshTimer;
+        private bool _updatingFilter;
+
+        public ConnectionsDialog(Func<List<ForwarderInstance>> getInstances, string initialRuleId)
+        {
+            _getInstances = getInstances;
+            _selectedRuleId = initialRuleId;
+
+            Text = "活跃连接管理（查看 / 断开连接）";
+            Size = new Size(920, 520);
+            MinimumSize = new Size(760, 380);
+            StartPosition = FormStartPosition.CenterParent;
+            Font = new Font("Microsoft YaHei UI", 9.5f);
+            BackColor = Color.FromArgb(248, 250, 252);
+            ShowInTaskbar = false;
+
+            // Top bar
+            var topBar = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 52,
+                BackColor = Color.White,
+                Padding = new Padding(14, 10, 14, 10)
+            };
+            topBar.Paint += delegate(object s, PaintEventArgs e)
+            {
+                using (var pen = new Pen(Color.FromArgb(226, 232, 240)))
+                {
+                    e.Graphics.DrawLine(pen, 0, topBar.Height - 1, topBar.Width, topBar.Height - 1);
+                }
+            };
+
+            var leftFlow = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Left,
+                AutoSize = true,
+                WrapContents = false,
+                Padding = new Padding(0, 2, 0, 0)
+            };
+
+            var lblFilter = new Label
+            {
+                Text = "筛选规则：",
+                AutoSize = true,
+                Margin = new Padding(0, 6, 4, 0),
+                ForeColor = Color.FromArgb(51, 65, 85)
+            };
+
+            _cmbFilter = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Width = 260,
+                Margin = new Padding(0, 2, 8, 0)
+            };
+            _cmbFilter.SelectedIndexChanged += OnFilterChanged;
+
+            _btnRefresh = MakeBtn("刷新", Color.FromArgb(241, 245, 249), Color.FromArgb(30, 41, 59), Color.FromArgb(203, 213, 225));
+            _btnRefresh.Click += delegate { RefreshConnections(); };
+
+            leftFlow.Controls.Add(lblFilter);
+            leftFlow.Controls.Add(_cmbFilter);
+            leftFlow.Controls.Add(_btnRefresh);
+
+            var rightFlow = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Right,
+                AutoSize = true,
+                WrapContents = false,
+                FlowDirection = FlowDirection.RightToLeft,
+                Padding = new Padding(0, 2, 0, 0)
+            };
+
+            _btnCloseAll = MakeBtn("断开当前全部连接", Color.FromArgb(220, 38, 38), Color.White, Color.FromArgb(220, 38, 38));
+            _btnCloseAll.FlatAppearance.BorderSize = 0;
+            _btnCloseAll.Margin = new Padding(0);
+            _btnCloseAll.Click += OnCloseAllClick;
+
+            _btnCloseSelected = MakeBtn("断开选中连接", Color.FromArgb(254, 242, 242), Color.FromArgb(185, 28, 28), Color.FromArgb(252, 165, 165));
+            _btnCloseSelected.Margin = new Padding(0, 0, 8, 0);
+            _btnCloseSelected.Click += OnCloseSelectedClick;
+
+            rightFlow.Controls.Add(_btnCloseAll);
+            rightFlow.Controls.Add(_btnCloseSelected);
+
+            topBar.Controls.Add(leftFlow);
+            topBar.Controls.Add(rightFlow);
+
+            // Grid
+            _grid = new DataGridView
+            {
+                Dock = DockStyle.Fill,
+                BackgroundColor = Color.White,
+                BorderStyle = BorderStyle.None,
+                AllowUserToAddRows = false,
+                AllowUserToDeleteRows = false,
+                AllowUserToResizeRows = false,
+                ReadOnly = true,
+                MultiSelect = true,
+                SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+                RowHeadersVisible = false,
+                EnableHeadersVisualStyles = false,
+                AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+                CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal,
+                GridColor = Color.FromArgb(226, 232, 240)
+            };
+            _grid.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(241, 245, 249);
+            _grid.ColumnHeadersDefaultCellStyle.ForeColor = Color.FromArgb(71, 85, 105);
+            _grid.ColumnHeadersDefaultCellStyle.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
+            _grid.ColumnHeadersHeight = 34;
+            _grid.RowTemplate.Height = 32;
+            _grid.DefaultCellStyle.SelectionBackColor = Color.FromArgb(219, 234, 254);
+            _grid.DefaultCellStyle.SelectionForeColor = Color.FromArgb(15, 23, 42);
+
+            _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "colId", HeaderText = "ID", FillWeight = 8 });
+            _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "colRule", HeaderText = "规则名称", FillWeight = 16 });
+            _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "colType", HeaderText = "类型", FillWeight = 7 });
+            _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "colClient", HeaderText = "客户端地址", FillWeight = 18 });
+            _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "colTarget", HeaderText = "目标地址", FillWeight = 21 });
+            _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "colState", HeaderText = "状态", FillWeight = 10 });
+            _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "colDuration", HeaderText = "连接时长", FillWeight = 10 });
+            _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "colTraffic", HeaderText = "流量 (↑ / ↓)", FillWeight = 15 });
+
+            var ctxMenu = new ContextMenuStrip();
+            ctxMenu.Items.Add("断开选中连接", null, OnCloseSelectedClick);
+            ctxMenu.Items.Add("断开该规则全部连接", null, OnCloseRuleAllClick);
+            _grid.ContextMenuStrip = ctxMenu;
+            _grid.CellMouseDown += delegate(object s, DataGridViewCellMouseEventArgs e)
+            {
+                if (e.Button == MouseButtons.Right && e.RowIndex >= 0 && !_grid.Rows[e.RowIndex].Selected)
+                {
+                    _grid.ClearSelection();
+                    _grid.Rows[e.RowIndex].Selected = true;
+                }
+            };
+
+            // Bottom bar
+            var bottomBar = new Panel
+            {
+                Dock = DockStyle.Bottom,
+                Height = 46,
+                BackColor = Color.White,
+                Padding = new Padding(14, 8, 14, 8)
+            };
+            bottomBar.Paint += delegate(object s, PaintEventArgs e)
+            {
+                using (var pen = new Pen(Color.FromArgb(226, 232, 240)))
+                {
+                    e.Graphics.DrawLine(pen, 0, 0, bottomBar.Width, 0);
+                }
+            };
+
+            _lblSummary = new Label
+            {
+                Text = "当前显示活跃连接: 0   |   全局活跃连接: 0",
+                Dock = DockStyle.Left,
+                AutoSize = true,
+                Padding = new Padding(0, 6, 0, 0),
+                ForeColor = Color.FromArgb(71, 85, 105)
+            };
+
+            var btnClose = MakeBtn("关闭", Color.White, Color.FromArgb(51, 65, 85), Color.FromArgb(203, 213, 225));
+            btnClose.Dock = DockStyle.Right;
+            btnClose.Width = 84;
+            btnClose.DialogResult = DialogResult.OK;
+
+            bottomBar.Controls.Add(_lblSummary);
+            bottomBar.Controls.Add(btnClose);
+
+            Controls.Add(_grid);
+            Controls.Add(topBar);
+            Controls.Add(bottomBar);
+            CancelButton = btnClose;
+
+            RebuildFilterDropdown();
+            RefreshConnections();
+
+            _refreshTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+            _refreshTimer.Tick += delegate { RefreshConnections(); };
+            _refreshTimer.Start();
+
+            FormClosed += delegate
+            {
+                if (_refreshTimer != null)
+                {
+                    _refreshTimer.Stop();
+                    _refreshTimer.Dispose();
+                }
+            };
+        }
+
+        private static Button MakeBtn(string text, Color bg, Color fg, Color border)
+        {
+            var btn = new Button
+            {
+                Text = text,
+                AutoSize = true,
+                MinimumSize = new Size(64, 30),
+                Padding = new Padding(8, 0, 8, 0),
+                BackColor = bg,
+                ForeColor = fg,
+                FlatStyle = FlatStyle.Flat,
+                Cursor = Cursors.Hand
+            };
+            btn.FlatAppearance.BorderColor = border;
+            return btn;
+        }
+
+        private void RebuildFilterDropdown()
+        {
+            _updatingFilter = true;
+            _cmbFilter.Items.Clear();
+            _dropdownRuleIds.Clear();
+
+            _cmbFilter.Items.Add("全部规则");
+            _dropdownRuleIds.Add(null);
+
+            var insts = _getInstances();
+            int selIdx = 0;
+            for (int i = 0; i < insts.Count; i++)
+            {
+                var r = insts[i].Rule;
+                string tag = r.IsSsh ? "SSH" : "TCP";
+                _cmbFilter.Items.Add(string.Format("[{0}] {1} (:{2})", tag, r.name, r.listenPort));
+                _dropdownRuleIds.Add(r.id);
+                if (!string.IsNullOrEmpty(_selectedRuleId) && r.id == _selectedRuleId)
+                {
+                    selIdx = i + 1;
+                }
+            }
+            _cmbFilter.SelectedIndex = selIdx;
+            _selectedRuleId = _dropdownRuleIds[selIdx];
+            _updatingFilter = false;
+        }
+
+        private void OnFilterChanged(object sender, EventArgs e)
+        {
+            if (_updatingFilter) return;
+            int idx = _cmbFilter.SelectedIndex;
+            _selectedRuleId = (idx >= 0 && idx < _dropdownRuleIds.Count) ? _dropdownRuleIds[idx] : null;
+            RefreshConnections();
+        }
+
+        private void RefreshConnections()
+        {
+            var prevKeys = new HashSet<string>();
+            foreach (DataGridViewRow row in _grid.SelectedRows)
+            {
+                if (row.Index >= 0 && row.Index < _connections.Count)
+                {
+                    var c = _connections[row.Index];
+                    prevKeys.Add(c.RuleId + "#" + c.Id);
+                }
+            }
+
+            var insts = _getInstances();
+            int globalTotal = 0;
+            var filtered = new List<ConnectionSnapshot>();
+            foreach (var inst in insts)
+            {
+                var list = inst.GetActiveConnections();
+                globalTotal += list.Count;
+                if (string.IsNullOrEmpty(_selectedRuleId) || inst.Rule.id == _selectedRuleId)
+                {
+                    filtered.AddRange(list);
+                }
+            }
+
+            _connections = filtered;
+            _grid.SuspendLayout();
+            _grid.Rows.Clear();
+            DateTime now = DateTime.Now;
+            for (int i = 0; i < _connections.Count; i++)
+            {
+                var c = _connections[i];
+                int rIdx = _grid.Rows.Add();
+                var row = _grid.Rows[rIdx];
+                row.Cells["colId"].Value = c.IsSsh ? ("SSH-" + c.Id) : ("#" + c.Id);
+                row.Cells["colRule"].Value = c.RuleName;
+                row.Cells["colType"].Value = c.IsSsh ? "SSH" : "TCP";
+                row.Cells["colType"].Style.ForeColor = c.IsSsh ? Color.FromArgb(124, 58, 237) : Color.FromArgb(37, 99, 235);
+                row.Cells["colClient"].Value = c.ClientAddress;
+                row.Cells["colTarget"].Value = c.TargetAddress;
+                row.Cells["colState"].Value = c.State;
+                row.Cells["colState"].Style.ForeColor = Color.FromArgb(22, 163, 74);
+                row.Cells["colDuration"].Value = c.IsSsh ? "-" : FormatDuration(now - c.ConnectedAt);
+                row.Cells["colTraffic"].Value = c.IsSsh ? "-" : string.Format("↑ {0} / ↓ {1}", FormatBytes(c.BytesIn), FormatBytes(c.BytesOut));
+                if (prevKeys.Contains(c.RuleId + "#" + c.Id))
+                {
+                    row.Selected = true;
+                }
+            }
+            _grid.ResumeLayout();
+
+            _lblSummary.Text = string.Format("当前显示活跃连接: {0}   |   全局活跃连接: {1}   （TCP 可单条断开，SSH 断开将重置隧道）",
+                _connections.Count, globalTotal);
+            _btnCloseAll.Enabled = _connections.Count > 0;
+        }
+
+        private void OnCloseSelectedClick(object sender, EventArgs e)
+        {
+            if (_grid.SelectedRows.Count == 0)
+            {
+                MessageBox.Show(this, "请先在列表中选择要断开的连接。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            var instMap = new Dictionary<string, ForwarderInstance>();
+            foreach (var inst in _getInstances())
+            {
+                instMap[inst.Rule.id] = inst;
+            }
+
+            var sshRules = new List<ForwarderInstance>();
+            var seenSsh = new HashSet<string>();
+
+            foreach (DataGridViewRow row in _grid.SelectedRows)
+            {
+                if (row.Index < 0 || row.Index >= _connections.Count) continue;
+                var c = _connections[row.Index];
+                ForwarderInstance inst;
+                if (!instMap.TryGetValue(c.RuleId, out inst)) continue;
+
+                if (c.CanCloseIndividually)
+                {
+                    inst.CloseConnection(c.Id);
+                }
+                else if (!seenSsh.Contains(c.RuleId))
+                {
+                    seenSsh.Add(c.RuleId);
+                    sshRules.Add(inst);
+                }
+            }
+
+            if (sshRules.Count > 0)
+            {
+                var names = new List<string>();
+                foreach (var s in sshRules) names.Add(s.Rule.name);
+                if (MessageBox.Show(
+                    this,
+                    "SSH 隧道连接由 ssh.exe 托管，无法仅断开单条连接。\r\n是否重置以下 SSH 隧道以断开其全部活动连接？\r\n\r\n" + string.Join("、", names.ToArray()),
+                    "断开 SSH 隧道连接",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question) == DialogResult.Yes)
+                {
+                    foreach (var s in sshRules) s.CloseAllConnections();
+                }
+            }
+
+            RefreshConnections();
+        }
+
+        private void OnCloseRuleAllClick(object sender, EventArgs e)
+        {
+            if (_grid.SelectedRows.Count == 0) return;
+            int idx = _grid.SelectedRows[0].Index;
+            if (idx < 0 || idx >= _connections.Count) return;
+            string ruleId = _connections[idx].RuleId;
+            foreach (var inst in _getInstances())
+            {
+                if (inst.Rule.id == ruleId)
+                {
+                    inst.CloseAllConnections();
+                    break;
+                }
+            }
+            RefreshConnections();
+        }
+
+        private void OnCloseAllClick(object sender, EventArgs e)
+        {
+            if (_connections.Count == 0) return;
+            string scopeDesc = string.IsNullOrEmpty(_selectedRuleId) ? "全部规则" : "当前筛选规则";
+            if (MessageBox.Show(
+                this,
+                string.Format("确定要断开「{0}」下的全部 {1} 条活跃连接吗？\r\n（TCP 规则监听端口会保持运行；SSH 规则将自动重连隧道。）", scopeDesc, _connections.Count),
+                "确认断开全部连接",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) != DialogResult.Yes)
+            {
+                return;
+            }
+
+            foreach (var inst in _getInstances())
+            {
+                if (string.IsNullOrEmpty(_selectedRuleId) || inst.Rule.id == _selectedRuleId)
+                {
+                    if (inst.ActiveConnections > 0)
+                    {
+                        inst.CloseAllConnections();
+                    }
+                }
+            }
+            RefreshConnections();
+        }
+
+        private static string FormatDuration(TimeSpan ts)
+        {
+            if (ts.TotalSeconds < 0) ts = TimeSpan.Zero;
+            int totalSec = (int)ts.TotalSeconds;
+            int h = totalSec / 3600;
+            int m = (totalSec % 3600) / 60;
+            int s = totalSec % 60;
+            return h > 0
+                ? string.Format("{0:D2}:{1:D2}:{2:D2}", h, m, s)
+                : string.Format("{0:D2}:{1:D2}", m, s);
+        }
+
+        private static string FormatBytes(long bytes)
+        {
+            if (bytes <= 0) return "0 B";
+            string[] units = { "B", "KB", "MB", "GB", "TB" };
+            int idx = 0;
+            double val = bytes;
+            while (val >= 1024 && idx < units.Length - 1)
+            {
+                val /= 1024;
+                idx++;
+            }
+            return string.Format(idx == 0 ? "{0:0} {1}" : "{0:0.0} {1}", val, units[idx]);
+        }
+    }
+
     public class MainForm : Form
     {
         private readonly string _configPath;
@@ -2916,8 +3756,8 @@ namespace PortForwardManager
             _configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "rules.json");
 
             Text = "端口转发管理器";
-            Size = new Size(1100, 640);
-            MinimumSize = new Size(920, 520);
+            Size = new Size(1180, 640);
+            MinimumSize = new Size(1000, 520);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Microsoft YaHei UI", 9.5f);
             BackColor = Color.FromArgb(248, 250, 252);
@@ -2986,6 +3826,9 @@ namespace PortForwardManager
             var btnStopAll = CreateButton("全部停止", Color.FromArgb(241, 245, 249), Color.FromArgb(185, 28, 28));
             btnStopAll.Click += delegate { StopAllRules(); };
 
+            var btnConnections = CreateButton("连接管理", Color.FromArgb(239, 246, 255), Color.FromArgb(29, 78, 216));
+            btnConnections.Click += delegate { ShowConnectionsDialog(null); };
+
             var btnExport = CreateButton("导出规则", Color.FromArgb(241, 245, 249), Color.FromArgb(30, 41, 59));
             btnExport.Click += delegate { ExportRules(); };
 
@@ -3008,6 +3851,8 @@ namespace PortForwardManager
             leftFlow.Controls.Add(new Panel { Width = 8, Height = 1 });
             leftFlow.Controls.Add(btnStartAll);
             leftFlow.Controls.Add(btnStopAll);
+            leftFlow.Controls.Add(new Panel { Width = 8, Height = 1 });
+            leftFlow.Controls.Add(btnConnections);
             leftFlow.Controls.Add(new Panel { Width = 8, Height = 1 });
             leftFlow.Controls.Add(btnExport);
             leftFlow.Controls.Add(btnImport);
@@ -3101,6 +3946,13 @@ namespace PortForwardManager
             rowMenu.Items.Add("启动", null, delegate { StartSelectedRule(); });
             rowMenu.Items.Add("停止", null, delegate { StopSelectedRule(); });
             rowMenu.Items.Add("重启", null, delegate { RestartSelectedRule(); });
+            rowMenu.Items.Add(new ToolStripSeparator());
+            rowMenu.Items.Add("查看活跃连接...", null, delegate
+            {
+                var sel = GetSelectedInstance();
+                ShowConnectionsDialog(sel != null ? sel.Rule.id : null);
+            });
+            rowMenu.Items.Add("断开该规则全部连接", null, delegate { CloseSelectedRuleConnections(); });
             rowMenu.Items.Add(new ToolStripSeparator());
             rowMenu.Items.Add("编辑规则", null, delegate { EditSelectedRule(); });
             rowMenu.Items.Add("切换开机自启", null, delegate { ToggleSelectedAutoStart(); });
@@ -3224,6 +4076,7 @@ namespace PortForwardManager
             trayMenu.Items.Add(new ToolStripSeparator());
             trayMenu.Items.Add("全部启动", null, delegate { StartAllRules(); });
             trayMenu.Items.Add("全部停止", null, delegate { StopAllRules(); });
+            trayMenu.Items.Add("连接管理（查看/断开）", null, delegate { RestoreWindow(); ShowConnectionsDialog(null); });
             trayMenu.Items.Add(_trayAutostartItem);
             trayMenu.Items.Add("云同步 (WebDAV)", null, delegate { RestoreWindow(); ShowWebDavSyncDialog(); });
             trayMenu.Items.Add("环境检测", null, delegate { RestoreWindow(); ShowEnvCheckDialog(null); });
@@ -3292,6 +4145,35 @@ namespace PortForwardManager
             {
                 dlg.ShowDialog(this);
             }
+        }
+
+        private void ShowConnectionsDialog(string initialRuleId)
+        {
+            using (var dlg = new ConnectionsDialog(delegate { return new List<ForwarderInstance>(_instances); }, initialRuleId))
+            {
+                dlg.ShowDialog(this);
+            }
+            RefreshGridAndLogs();
+        }
+
+        private void CloseSelectedRuleConnections()
+        {
+            var inst = GetSelectedInstance();
+            if (inst == null) return;
+            if (inst.Rule.IsSsh)
+            {
+                if (MessageBox.Show(
+                    this,
+                    string.Format("将重置 SSH 隧道「{0}」以断开其全部活动连接并自动重连，确定继续吗？", inst.Rule.name),
+                    "断开 SSH 隧道连接",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question) != DialogResult.Yes)
+                {
+                    return;
+                }
+            }
+            inst.CloseAllConnections();
+            RefreshGridAndLogs();
         }
 
         private void ShowWebDavSyncDialog()
@@ -3864,6 +4746,14 @@ namespace PortForwardManager
 
         private void RefreshGridAndLogs()
         {
+            foreach (var inst in _instances)
+            {
+                if (inst.Rule.IsSsh && inst.Status == RuleStatus.Running)
+                {
+                    inst.RefreshSshConnectionCount();
+                }
+            }
+
             if (_grid.Rows.Count != _instances.Count)
             {
                 RebuildGrid();
@@ -3936,7 +4826,7 @@ namespace PortForwardManager
             row.Cells["colTarget"].Value = inst.Rule.IsSsh
                 ? string.Format("{0}:{1} (经由 {2})", inst.Rule.targetHost, inst.Rule.targetPort, inst.Rule.sshHost)
                 : string.Format("{0}:{1}", inst.Rule.targetHost, inst.Rule.targetPort);
-            row.Cells["colActive"].Value = inst.Rule.IsSsh ? "-" : inst.ActiveConnections.ToString();
+            row.Cells["colActive"].Value = inst.ActiveConnections.ToString();
             row.Cells["colTotal"].Value = inst.Rule.IsSsh ? "-" : inst.TotalConnections.ToString();
             row.Cells["colTraffic"].Value = inst.Rule.IsSsh ? "SSH 隧道" : string.Format("↑ {0} / ↓ {1}", FormatBytes(inst.BytesIn), FormatBytes(inst.BytesOut));
             row.Cells["colAuto"].Value = inst.Rule.autoStart;

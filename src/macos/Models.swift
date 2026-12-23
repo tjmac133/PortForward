@@ -115,6 +115,31 @@ public struct AppConfig: Codable {
     public var rules: [RuleConfig]?
 }
 
+public struct ConnectionSnapshot {
+    public let id: UInt64
+    public let ruleId: String
+    public let ruleName: String
+    public let isSsh: Bool
+    public let clientAddress: String
+    public let targetAddress: String
+    public let state: String
+    public let connectedAt: Date
+    public let bytesIn: Int64
+    public let bytesOut: Int64
+    public let canCloseIndividually: Bool
+}
+
+public func formatDuration(_ seconds: TimeInterval) -> String {
+    let total = max(0, Int(seconds))
+    let h = total / 3600
+    let m = (total % 3600) / 60
+    let s = total % 60
+    if h > 0 {
+        return String(format: "%02d:%02d:%02d", h, m, s)
+    }
+    return String(format: "%02d:%02d", m, s)
+}
+
 public enum RuleStatus: Int {
     case stopped = 0
     case running = 1
