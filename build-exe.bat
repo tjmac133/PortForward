@@ -9,6 +9,8 @@ set "OUT=%DIR%PortForwardManager.exe"
 
 if not exist "%CSC%" (
     echo [ERROR] 未找到 .NET Framework 4.x 编译器: %CSC%
+    echo 请下载安装 .NET Framework 4.8: https://dotnet.microsoft.com/download/dotnet-framework/net48
+    pause
     exit /b 1
 )
 

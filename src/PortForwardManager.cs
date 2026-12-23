@@ -174,9 +174,7 @@ namespace PortForwardManager
 
         private static string FindSshExe()
         {
-            string sysSsh = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"OpenSSH\ssh.exe");
-            if (File.Exists(sysSsh)) return sysSsh;
-            return "ssh.exe";
+            return EnvironmentChecker.FindSshExe();
         }
 
         private bool StartSsh()
@@ -191,6 +189,13 @@ namespace PortForwardManager
                 {
                     Status = RuleStatus.Error;
                     LastError = "未配置 SSH 服务器地址";
+                    _log(Rule.id, "SSH 启动失败: " + LastError, true);
+                    return false;
+                }
+                if (string.IsNullOrEmpty(FindSshExe()))
+                {
+                    Status = RuleStatus.Error;
+                    LastError = "未检测到 OpenSSH (ssh.exe)，请点击「环境检测」安装";
                     _log(Rule.id, "SSH 启动失败: " + LastError, true);
                     return false;
                 }
@@ -704,6 +709,9 @@ namespace PortForwardManager
         private readonly TextBox _txtSshPassphrase;
         private readonly Label _lblPassphraseNote;
         private readonly Label _lblSshHint;
+        private readonly Button _btnTestSsh;
+        private readonly Label _lblTestStatus;
+        private CancellationTokenSource _testCts;
 
         private readonly CheckBox _chkAutoStart;
         private readonly CheckBox _chkStartNow;
@@ -985,6 +993,43 @@ namespace PortForwardManager
             sshGrid.Controls.Add(_lblSshHint, 1, 5);
             sshGrid.SetColumnSpan(_lblSshHint, 3);
 
+            // SSH Row 6: Test Connection button + status
+            sshGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            var testFlow = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                WrapContents = true,
+                Margin = new Padding(0, S(8), 0, 0)
+            };
+            _btnTestSsh = new Button
+            {
+                Text = "测试 SSH 连接",
+                AutoSize = true,
+                Height = S(30),
+                Padding = new Padding(S(10), 0, S(10), 0),
+                Margin = new Padding(0, 0, S(10), 0),
+                BackColor = Color.FromArgb(240, 253, 244),
+                ForeColor = Color.FromArgb(21, 128, 61),
+                FlatStyle = FlatStyle.Flat,
+                Cursor = Cursors.Hand
+            };
+            _btnTestSsh.FlatAppearance.BorderColor = Color.FromArgb(134, 239, 172);
+            _btnTestSsh.Click += OnTestSshClick;
+
+            _lblTestStatus = new Label
+            {
+                Text = "",
+                AutoSize = true,
+                MaximumSize = new Size(S(300), 0),
+                Margin = new Padding(0, S(6), 0, 0),
+                ForeColor = Color.FromArgb(71, 85, 105)
+            };
+            testFlow.Controls.Add(_btnTestSsh);
+            testFlow.Controls.Add(_lblTestStatus);
+            sshGrid.Controls.Add(testFlow, 1, 6);
+            sshGrid.SetColumnSpan(testFlow, 3);
+
             Action updateAuthModeUi = delegate
             {
                 int idx = _cmbSshAuthMode.SelectedIndex;
@@ -1182,6 +1227,234 @@ namespace PortForwardManager
             Controls.Add(root);
             AcceptButton = btnOk;
             CancelButton = btnCancel;
+            FormClosed += delegate
+            {
+                if (_testCts != null)
+                {
+                    try { _testCts.Cancel(); } catch { }
+                    try { _testCts.Dispose(); } catch { }
+                    _testCts = null;
+                }
+            };
+        }
+
+        private async void OnTestSshClick(object sender, EventArgs e)
+        {
+            string sshExe = EnvironmentChecker.FindSshExe();
+            if (string.IsNullOrEmpty(sshExe))
+            {
+                using (var dlg = new EnvCheckDialog(null))
+                {
+                    dlg.ShowDialog(this);
+                }
+                return;
+            }
+
+            string sshAuthMode = _cmbSshAuthMode.SelectedIndex == 1 ? "key" : (_cmbSshAuthMode.SelectedIndex == 2 ? "key_password" : "password");
+            string sshHost = _txtSshHost.Text.Trim();
+            int sshPort = (int)_numSshPort.Value;
+            string sshUser = _txtSshUser.Text.Trim();
+            string sshKeyPath = _txtSshKeyPath.Text.Trim();
+            string sshPassphrase = _txtSshPassphrase.Text;
+            string sshPassword = _txtSshPassword.Text;
+
+            if (string.IsNullOrEmpty(sshHost))
+            {
+                MessageBox.Show(this, "请先填写 SSH 主机地址。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (sshAuthMode == "password")
+            {
+                if (string.IsNullOrEmpty(sshUser) || string.IsNullOrEmpty(sshPassword))
+                {
+                    MessageBox.Show(this, "请先填写 SSH 用户名和密码。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+            }
+            else if (sshAuthMode == "key")
+            {
+                if (!string.IsNullOrEmpty(sshKeyPath) && !File.Exists(sshKeyPath))
+                {
+                    MessageBox.Show(this, "指定的证书/私钥文件不存在：" + sshKeyPath, "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+            }
+            else if (sshAuthMode == "key_password")
+            {
+                if (string.IsNullOrEmpty(sshKeyPath) || !File.Exists(sshKeyPath))
+                {
+                    MessageBox.Show(this, "请先选择有效的证书/私钥文件。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                if (string.IsNullOrEmpty(sshPassword))
+                {
+                    MessageBox.Show(this, "请先填写 SSH 登录密码。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+            }
+
+            if (_testCts != null)
+            {
+                try { _testCts.Cancel(); } catch { }
+                try { _testCts.Dispose(); } catch { }
+            }
+            _testCts = new CancellationTokenSource();
+            var token = _testCts.Token;
+
+            _btnTestSsh.Enabled = false;
+            _btnTestSsh.Text = "测试中...";
+            _lblTestStatus.ForeColor = Color.FromArgb(37, 99, 235);
+            _lblTestStatus.Text = "正在连接 " + sshHost + ":" + sshPort + " ...";
+
+            var result = await Task.Run(() => RunSshTest(sshExe, sshAuthMode, sshHost, sshPort, sshUser, sshKeyPath, sshPassphrase, sshPassword, token));
+
+            if (IsDisposed || token.IsCancellationRequested) return;
+
+            _btnTestSsh.Enabled = true;
+            _btnTestSsh.Text = "测试 SSH 连接";
+            if (result.Item1)
+            {
+                _lblTestStatus.ForeColor = Color.FromArgb(21, 128, 61);
+                _lblTestStatus.Text = result.Item2;
+            }
+            else
+            {
+                _lblTestStatus.ForeColor = Color.FromArgb(185, 28, 28);
+                _lblTestStatus.Text = "✗ " + result.Item2;
+            }
+        }
+
+        private static Tuple<bool, string> RunSshTest(
+            string sshExe, string authMode, string sshHost, int sshPort,
+            string sshUser, string sshKeyPath, string sshPassphrase, string sshPassword,
+            CancellationToken token)
+        {
+            string askpassPath = null;
+            Process proc = null;
+            var sw = Stopwatch.StartNew();
+
+            try
+            {
+                bool hasPassword = !string.IsNullOrEmpty(sshPassword);
+                bool hasPassphrase = !string.IsNullOrEmpty(sshPassphrase);
+                bool useAskpass = (authMode == "password" && hasPassword)
+                    || (authMode == "key" && hasPassphrase)
+                    || (authMode == "key_password" && (hasPassword || hasPassphrase));
+
+                var args = new StringBuilder();
+                args.Append("-T ");
+                args.Append("-o ConnectTimeout=10 ");
+                args.Append("-o StrictHostKeyChecking=accept-new ");
+                args.Append("-o NumberOfPasswordPrompts=1 ");
+                args.AppendFormat("-p {0} ", sshPort);
+
+                if (authMode == "password")
+                {
+                    args.Append("-o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive ");
+                }
+                else
+                {
+                    if (!string.IsNullOrWhiteSpace(sshKeyPath))
+                    {
+                        args.AppendFormat("-i \"{0}\" -o IdentitiesOnly=yes ", sshKeyPath.Trim());
+                    }
+                    if (authMode == "key" && !hasPassphrase)
+                    {
+                        args.Append("-o BatchMode=yes ");
+                    }
+                }
+
+                string dest = string.IsNullOrWhiteSpace(sshUser) ? sshHost : (sshUser + "@" + sshHost);
+                args.Append(dest);
+                args.Append(" exit 0");
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = sshExe,
+                    Arguments = args.ToString(),
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardError = true,
+                    RedirectStandardOutput = true
+                };
+
+                if (useAskpass)
+                {
+                    askpassPath = Path.Combine(Path.GetTempPath(), "pfm-test-askpass-" + Guid.NewGuid().ToString("N") + ".cmd");
+                    string askpassScript = "@powershell -NoProfile -Command \"$p = $args[0]; if ($p -match 'passphrase') { [Console]::WriteLine($env:PFM_SSH_PASSPHRASE) } else { [Console]::WriteLine($env:PFM_SSH_PASS) }\" %*\r\n";
+                    File.WriteAllText(askpassPath, askpassScript, Encoding.ASCII);
+                    psi.EnvironmentVariables["SSH_ASKPASS"] = askpassPath;
+                    psi.EnvironmentVariables["SSH_ASKPASS_REQUIRE"] = "force";
+                    psi.EnvironmentVariables["DISPLAY"] = "pfm:0";
+                    psi.EnvironmentVariables["PFM_SSH_PASS"] = sshPassword ?? "";
+                    psi.EnvironmentVariables["PFM_SSH_PASSPHRASE"] = sshPassphrase ?? "";
+                }
+
+                var errBuf = new StringBuilder();
+                proc = new Process { StartInfo = psi };
+                proc.ErrorDataReceived += delegate(object s, DataReceivedEventArgs ev)
+                {
+                    if (!string.IsNullOrWhiteSpace(ev.Data))
+                    {
+                        errBuf.AppendLine(ev.Data.Trim());
+                    }
+                };
+
+                proc.Start();
+                proc.BeginErrorReadLine();
+
+                int waited = 0;
+                while (!proc.HasExited && waited < 15000)
+                {
+                    if (token.IsCancellationRequested)
+                    {
+                        try { proc.Kill(); } catch { }
+                        return Tuple.Create(false, "测试已取消");
+                    }
+                    Thread.Sleep(100);
+                    waited += 100;
+                }
+
+                if (!proc.HasExited)
+                {
+                    try { proc.Kill(); } catch { }
+                    return Tuple.Create(false, "连接超时 (15秒)");
+                }
+
+                sw.Stop();
+                if (proc.ExitCode == 0)
+                {
+                    return Tuple.Create(true, string.Format("✓ 连接成功 ({0} ms)", sw.ElapsedMilliseconds));
+                }
+
+                string errMsg = errBuf.ToString().Trim();
+                if (string.IsNullOrEmpty(errMsg))
+                {
+                    errMsg = string.Format("认证或连接失败 (退出码 {0})", proc.ExitCode);
+                }
+                else
+                {
+                    string[] lines = errMsg.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                    errMsg = lines.Length > 0 ? lines[lines.Length - 1] : errMsg;
+                }
+                return Tuple.Create(false, errMsg);
+            }
+            catch (Exception ex)
+            {
+                return Tuple.Create(false, ex.Message);
+            }
+            finally
+            {
+                if (proc != null)
+                {
+                    try { if (!proc.HasExited) proc.Kill(); } catch { }
+                    try { proc.Dispose(); } catch { }
+                }
+                if (!string.IsNullOrEmpty(askpassPath))
+                {
+                    try { if (File.Exists(askpassPath)) File.Delete(askpassPath); } catch { }
+                }
+            }
         }
 
         private static Label MakeLabel(string text)
@@ -1313,6 +1586,437 @@ namespace PortForwardManager
         }
     }
 
+    public class DepCheckResult
+    {
+        public string Name;
+        public bool Installed;
+        public string VersionOrDetail;
+        public string ExecutablePath;
+        public string RequiredFor;
+        public string DownloadUrl;
+        public bool SupportsWindowsOptionalInstall;
+    }
+
+    internal static class EnvironmentChecker
+    {
+        public const string OpenSshDownloadUrl = "https://github.com/PowerShell/Win32-OpenSSH/releases";
+        public const string PowerShellDownloadUrl = "https://github.com/PowerShell/PowerShell/releases";
+        public const string DotNetDownloadUrl = "https://dotnet.microsoft.com/download/dotnet-framework/net48";
+
+        public static string FindSshExe()
+        {
+            string sysSsh = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"OpenSSH\ssh.exe");
+            if (File.Exists(sysSsh)) return sysSsh;
+
+            string fromPath = FindInPath("ssh.exe");
+            if (!string.IsNullOrEmpty(fromPath)) return fromPath;
+
+            string[] commonPaths =
+            {
+                @"C:\Program Files\OpenSSH\ssh.exe",
+                @"C:\Program Files\Git\usr\bin\ssh.exe",
+                @"C:\Program Files (x86)\Git\usr\bin\ssh.exe"
+            };
+            foreach (var p in commonPaths)
+            {
+                if (File.Exists(p)) return p;
+            }
+            return null;
+        }
+
+        public static string FindPowerShellExe()
+        {
+            string sysPs = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe");
+            if (File.Exists(sysPs)) return sysPs;
+            return FindInPath("powershell.exe");
+        }
+
+        private static string FindInPath(string exeName)
+        {
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (string rawDir in pathEnv.Split(';'))
+            {
+                string dir = rawDir.Trim().Trim('"');
+                if (string.IsNullOrEmpty(dir)) continue;
+                try
+                {
+                    string candidate = Path.Combine(dir, exeName);
+                    if (File.Exists(candidate)) return candidate;
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        private static string GetCommandVersion(string exePath, string arguments)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = exePath,
+                    Arguments = arguments,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var proc = Process.Start(psi))
+                {
+                    if (proc == null) return "";
+                    string stdout = proc.StandardOutput.ReadToEnd();
+                    string stderr = proc.StandardError.ReadToEnd();
+                    proc.WaitForExit(2000);
+                    string combined = (string.IsNullOrWhiteSpace(stdout) ? stderr : stdout).Trim();
+                    int nl = combined.IndexOfAny(new[] { '\r', '\n' });
+                    return nl > 0 ? combined.Substring(0, nl).Trim() : combined;
+                }
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        public static List<DepCheckResult> CheckAll()
+        {
+            var results = new List<DepCheckResult>();
+
+            // 1. .NET Framework
+            results.Add(new DepCheckResult
+            {
+                Name = ".NET Framework 运行时",
+                Installed = true,
+                VersionOrDetail = "CLR " + Environment.Version.ToString(),
+                ExecutablePath = RuntimeEnvironment.GetRuntimeDirectory(),
+                RequiredFor = "程序主界面与本地 TCP 转发",
+                DownloadUrl = DotNetDownloadUrl,
+                SupportsWindowsOptionalInstall = false
+            });
+
+            // 2. OpenSSH Client
+            string sshPath = FindSshExe();
+            string sshVer = !string.IsNullOrEmpty(sshPath) ? GetCommandVersion(sshPath, "-V") : "";
+            results.Add(new DepCheckResult
+            {
+                Name = "OpenSSH 客户端 (ssh.exe)",
+                Installed = !string.IsNullOrEmpty(sshPath),
+                VersionOrDetail = !string.IsNullOrEmpty(sshPath)
+                    ? (string.IsNullOrEmpty(sshVer) ? "已安装" : sshVer)
+                    : "未检测到，SSH 隧道转发不可用",
+                ExecutablePath = sshPath ?? "",
+                RequiredFor = "SSH 隧道转发（远程端口映射）",
+                DownloadUrl = OpenSshDownloadUrl,
+                SupportsWindowsOptionalInstall = true
+            });
+
+            // 3. PowerShell (for SSH_ASKPASS)
+            string psPath = FindPowerShellExe();
+            results.Add(new DepCheckResult
+            {
+                Name = "Windows PowerShell",
+                Installed = !string.IsNullOrEmpty(psPath),
+                VersionOrDetail = !string.IsNullOrEmpty(psPath) ? "已就绪" : "未检测到，SSH 密码/通行短语自动填充可能受限",
+                ExecutablePath = psPath ?? "",
+                RequiredFor = "SSH 密码与证书通行短语静默认证",
+                DownloadUrl = PowerShellDownloadUrl,
+                SupportsWindowsOptionalInstall = false
+            });
+
+            return results;
+        }
+
+        public static bool HasMissingDependencies(List<DepCheckResult> results)
+        {
+            foreach (var r in results)
+            {
+                if (!r.Installed) return true;
+            }
+            return false;
+        }
+
+        public static void OpenUrl(string url)
+        {
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
+        }
+
+        public static void OpenWindowsOptionalFeatures()
+        {
+            try { Process.Start(new ProcessStartInfo("ms-settings:optionalfeatures") { UseShellExecute = true }); } catch { }
+        }
+
+        public static void InstallOpenSshElevated()
+        {
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = "-NoExit -Command \"Write-Host '正在安装 Windows OpenSSH 客户端，请稍候...'; Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0; Write-Host '安装完成，可关闭此窗口并点击「重新检测」。'\"",
+                    UseShellExecute = true,
+                    Verb = "runas"
+                };
+                Process.Start(psi);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("未能启动管理员安装窗口: " + ex.Message, "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+    }
+
+    public class EnvCheckDialog : Form
+    {
+        private readonly TableLayoutPanel _listPanel;
+        private readonly Label _lblHeaderStatus;
+        private readonly Func<int, int> _s;
+
+        public EnvCheckDialog(List<DepCheckResult> initialResults)
+        {
+            Text = "运行环境与基础依赖检测";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            Font = new Font("Microsoft YaHei UI", 9.5f);
+            BackColor = Color.White;
+            AutoScaleMode = AutoScaleMode.None;
+            AutoSize = true;
+            AutoSizeMode = AutoSizeMode.GrowAndShrink;
+
+            float scale = 1f;
+            using (var g = CreateGraphics())
+            {
+                if (g.DpiX > 96f) scale = g.DpiX / 96f;
+            }
+            _s = delegate(int px) { return (int)Math.Round(px * scale); };
+
+            var root = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                Padding = new Padding(_s(20), _s(16), _s(20), _s(16)),
+                BackColor = Color.White
+            };
+
+            _lblHeaderStatus = new Label
+            {
+                AutoSize = true,
+                Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold),
+                Margin = new Padding(0, 0, 0, _s(12))
+            };
+            root.Controls.Add(_lblHeaderStatus, 0, 0);
+
+            _listPanel = new TableLayoutPanel
+            {
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                Margin = new Padding(0)
+            };
+            root.Controls.Add(_listPanel, 0, 1);
+
+            var bottomFlow = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                FlowDirection = FlowDirection.RightToLeft,
+                WrapContents = false,
+                Margin = new Padding(0, _s(14), 0, 0)
+            };
+
+            var btnClose = new Button
+            {
+                Text = "关闭",
+                Size = new Size(_s(88), _s(34)),
+                Margin = new Padding(_s(8), 0, 0, 0),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(37, 99, 235),
+                ForeColor = Color.White,
+                Cursor = Cursors.Hand,
+                DialogResult = DialogResult.OK
+            };
+            btnClose.FlatAppearance.BorderSize = 0;
+
+            var btnRecheck = new Button
+            {
+                Text = "重新检测",
+                Size = new Size(_s(96), _s(34)),
+                Margin = new Padding(0),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.White,
+                ForeColor = Color.FromArgb(51, 65, 85),
+                Cursor = Cursors.Hand
+            };
+            btnRecheck.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+            btnRecheck.Click += delegate { RenderResults(EnvironmentChecker.CheckAll()); };
+
+            bottomFlow.Controls.Add(btnClose);
+            bottomFlow.Controls.Add(btnRecheck);
+            root.Controls.Add(bottomFlow, 0, 2);
+
+            Controls.Add(root);
+            AcceptButton = btnClose;
+            CancelButton = btnClose;
+
+            RenderResults(initialResults ?? EnvironmentChecker.CheckAll());
+        }
+
+        private void RenderResults(List<DepCheckResult> results)
+        {
+            bool hasMissing = EnvironmentChecker.HasMissingDependencies(results);
+            _lblHeaderStatus.Text = hasMissing
+                ? "检测到缺少部分基础依赖，可能影响 SSH 转发功能："
+                : "所有基础运行环境均已就绪，可正常使用全部功能。";
+            _lblHeaderStatus.ForeColor = hasMissing ? Color.FromArgb(185, 28, 28) : Color.FromArgb(21, 128, 61);
+
+            _listPanel.SuspendLayout();
+            _listPanel.Controls.Clear();
+            _listPanel.RowStyles.Clear();
+
+            int cardWidth = _s(540);
+            for (int i = 0; i < results.Count; i++)
+            {
+                var item = results[i];
+                _listPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+                var card = new Panel
+                {
+                    Width = cardWidth,
+                    AutoSize = true,
+                    AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                    MinimumSize = new Size(cardWidth, 0),
+                    BackColor = item.Installed ? Color.FromArgb(248, 250, 252) : Color.FromArgb(254, 242, 242),
+                    Padding = new Padding(_s(12), _s(10), _s(12), _s(10)),
+                    Margin = new Padding(0, 0, 0, _s(8))
+                };
+                Color borderColor = item.Installed ? Color.FromArgb(226, 232, 240) : Color.FromArgb(252, 165, 165);
+                card.Paint += delegate(object s, PaintEventArgs e)
+                {
+                    using (var pen = new Pen(borderColor))
+                    {
+                        e.Graphics.DrawRectangle(pen, 0, 0, card.Width - 1, card.Height - 1);
+                    }
+                };
+
+                var inner = new TableLayoutPanel
+                {
+                    Dock = DockStyle.Fill,
+                    AutoSize = true,
+                    AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                    ColumnCount = 1,
+                    BackColor = Color.Transparent
+                };
+
+                var lblTitle = new Label
+                {
+                    Text = string.Format("{0}  {1}", item.Installed ? "✓" : "✗", item.Name),
+                    AutoSize = true,
+                    Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold),
+                    ForeColor = item.Installed ? Color.FromArgb(21, 128, 61) : Color.FromArgb(185, 28, 28),
+                    Margin = new Padding(0, 0, 0, _s(3))
+                };
+                inner.Controls.Add(lblTitle);
+
+                var lblDetail = new Label
+                {
+                    Text = string.Format("状态：{0}   |   用途：{1}", item.VersionOrDetail, item.RequiredFor),
+                    AutoSize = true,
+                    MaximumSize = new Size(cardWidth - _s(28), 0),
+                    ForeColor = Color.FromArgb(51, 65, 85),
+                    Margin = new Padding(0, 0, 0, _s(2))
+                };
+                inner.Controls.Add(lblDetail);
+
+                if (!string.IsNullOrEmpty(item.ExecutablePath))
+                {
+                    var lblPath = new Label
+                    {
+                        Text = "路径：" + item.ExecutablePath,
+                        AutoSize = true,
+                        MaximumSize = new Size(cardWidth - _s(28), 0),
+                        ForeColor = Color.FromArgb(100, 116, 139),
+                        Font = new Font("Microsoft YaHei UI", 8.5f),
+                        Margin = new Padding(0)
+                    };
+                    inner.Controls.Add(lblPath);
+                }
+
+                if (!item.Installed)
+                {
+                    var actionFlow = new FlowLayoutPanel
+                    {
+                        AutoSize = true,
+                        WrapContents = true,
+                        Margin = new Padding(0, _s(8), 0, 0)
+                    };
+
+                    if (item.SupportsWindowsOptionalInstall)
+                    {
+                        var btnAutoInstall = new Button
+                        {
+                            Text = "一键安装 OpenSSH (管理员)",
+                            AutoSize = true,
+                            Height = _s(28),
+                            Padding = new Padding(_s(8), 0, _s(8), 0),
+                            Margin = new Padding(0, 0, _s(8), 0),
+                            BackColor = Color.FromArgb(37, 99, 235),
+                            ForeColor = Color.White,
+                            FlatStyle = FlatStyle.Flat,
+                            Cursor = Cursors.Hand
+                        };
+                        btnAutoInstall.FlatAppearance.BorderSize = 0;
+                        btnAutoInstall.Click += delegate { EnvironmentChecker.InstallOpenSshElevated(); };
+                        actionFlow.Controls.Add(btnAutoInstall);
+
+                        var btnWinSettings = new Button
+                        {
+                            Text = "打开 Windows 可选功能",
+                            AutoSize = true,
+                            Height = _s(28),
+                            Padding = new Padding(_s(8), 0, _s(8), 0),
+                            Margin = new Padding(0, 0, _s(8), 0),
+                            BackColor = Color.White,
+                            ForeColor = Color.FromArgb(51, 65, 85),
+                            FlatStyle = FlatStyle.Flat,
+                            Cursor = Cursors.Hand
+                        };
+                        btnWinSettings.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+                        btnWinSettings.Click += delegate { EnvironmentChecker.OpenWindowsOptionalFeatures(); };
+                        actionFlow.Controls.Add(btnWinSettings);
+                    }
+
+                    string url = item.DownloadUrl;
+                    var btnDownload = new Button
+                    {
+                        Text = "打开官方下载页",
+                        AutoSize = true,
+                        Height = _s(28),
+                        Padding = new Padding(_s(8), 0, _s(8), 0),
+                        Margin = new Padding(0),
+                        BackColor = Color.White,
+                        ForeColor = Color.FromArgb(37, 99, 235),
+                        FlatStyle = FlatStyle.Flat,
+                        Cursor = Cursors.Hand
+                    };
+                    btnDownload.FlatAppearance.BorderColor = Color.FromArgb(147, 197, 253);
+                    btnDownload.Click += delegate { EnvironmentChecker.OpenUrl(url); };
+                    actionFlow.Controls.Add(btnDownload);
+
+                    inner.Controls.Add(actionFlow);
+                }
+
+                card.Controls.Add(inner);
+                _listPanel.Controls.Add(card, 0, i);
+            }
+
+            _listPanel.ResumeLayout();
+        }
+    }
+
     public class MainForm : Form
     {
         private readonly string _configPath;
@@ -1416,6 +2120,9 @@ namespace PortForwardManager
             var btnImport = CreateButton("导入规则", Color.FromArgb(241, 245, 249), Color.FromArgb(30, 41, 59));
             btnImport.Click += delegate { ImportRules(); };
 
+            var btnEnvCheck = CreateButton("环境检测", Color.FromArgb(241, 245, 249), Color.FromArgb(30, 41, 59));
+            btnEnvCheck.Click += delegate { ShowEnvCheckDialog(null); };
+
             leftFlow.Controls.Add(btnAdd);
             leftFlow.Controls.Add(btnEdit);
             leftFlow.Controls.Add(btnDelete);
@@ -1429,6 +2136,7 @@ namespace PortForwardManager
             leftFlow.Controls.Add(new Panel { Width = 8, Height = 1 });
             leftFlow.Controls.Add(btnExport);
             leftFlow.Controls.Add(btnImport);
+            leftFlow.Controls.Add(btnEnvCheck);
 
             _chkAutostart = new CheckBox
             {
@@ -1641,6 +2349,7 @@ namespace PortForwardManager
             trayMenu.Items.Add("全部启动", null, delegate { StartAllRules(); });
             trayMenu.Items.Add("全部停止", null, delegate { StopAllRules(); });
             trayMenu.Items.Add(_trayAutostartItem);
+            trayMenu.Items.Add("环境检测", null, delegate { RestoreWindow(); ShowEnvCheckDialog(null); });
             trayMenu.Items.Add(new ToolStripSeparator());
             trayMenu.Items.Add("退出程序", null, delegate { ExitApplication(); });
 
@@ -1672,6 +2381,39 @@ namespace PortForwardManager
                     Hide();
                     ShowInTaskbar = false;
                 }));
+            }
+
+            // Background environment dependency check
+            var ignored = Task.Run(delegate
+            {
+                var results = EnvironmentChecker.CheckAll();
+                bool missing = EnvironmentChecker.HasMissingDependencies(results);
+                foreach (var r in results)
+                {
+                    AppendLog("env", string.Format("{0}: {1}", r.Name, r.Installed ? r.VersionOrDetail : "未安装 (" + r.RequiredFor + ")"), !r.Installed);
+                }
+                if (missing && !_startMinimized)
+                {
+                    try
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            if (!IsDisposed)
+                            {
+                                ShowEnvCheckDialog(results);
+                            }
+                        }));
+                    }
+                    catch { }
+                }
+            });
+        }
+
+        private void ShowEnvCheckDialog(List<DepCheckResult> prechecked)
+        {
+            using (var dlg = new EnvCheckDialog(prechecked))
+            {
+                dlg.ShowDialog(this);
             }
         }
 
@@ -2101,6 +2843,11 @@ namespace PortForwardManager
         {
             var inst = GetSelectedInstance();
             if (inst == null) return;
+            if (inst.Rule.IsSsh && string.IsNullOrEmpty(EnvironmentChecker.FindSshExe()))
+            {
+                ShowEnvCheckDialog(null);
+                return;
+            }
             inst.Start();
             RefreshGridAndLogs();
         }
