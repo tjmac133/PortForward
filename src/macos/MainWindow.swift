@@ -35,6 +35,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate, NSTableView
             backing: .buffered,
             defer: false
         )
+        w.isReleasedWhenClosed = false
         w.title = "端口转发管理器"
         w.minSize = NSSize(width: 1060, height: 520)
         w.backgroundColor = UITheme.slateBg

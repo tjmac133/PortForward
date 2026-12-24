@@ -249,6 +249,7 @@ public final class RuleEditDialog: NSObject, NSWindowDelegate {
     private var btnOk: FlatButton!
 
     private var testToken: SshTestToken?
+    private var hasFinished = false
 
     public init(existing: RuleConfig?) {
         self.existingId = existing?.id
@@ -260,6 +261,8 @@ public final class RuleEditDialog: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
+        w.isReleasedWhenClosed = false
+        w.animationBehavior = .none
         w.title = existing != nil ? "编辑转发规则" : "新增转发规则"
         w.backgroundColor = .white
         w.appearance = NSAppearance(named: .aqua)
@@ -783,20 +786,25 @@ public final class RuleEditDialog: NSObject, NSWindowDelegate {
             sshPassword: isSsh ? sshPassword : ""
         )
 
-        testToken?.cancel()
-        window.orderOut(nil)
-        NSApp.stopModal(withCode: .OK)
+        finishModal(code: .OK)
     }
 
     @objc private func onCancel() {
-        testToken?.cancel()
-        window.orderOut(nil)
-        NSApp.stopModal(withCode: .cancel)
+        finishModal(code: .cancel)
     }
 
-    public func windowWillClose(_ notification: Notification) {
+    public func windowShouldClose(_ sender: NSWindow) -> Bool {
+        finishModal(code: .cancel)
+        return false
+    }
+
+    private func finishModal(code: NSApplication.ModalResponse) {
+        guard !hasFinished else { return }
+        hasFinished = true
         testToken?.cancel()
-        NSApp.stopModal(withCode: .cancel)
+        window.delegate = nil
+        window.orderOut(nil)
+        NSApp.stopModal(withCode: code)
     }
 
     @discardableResult
@@ -816,6 +824,7 @@ public final class EnvCheckDialog: NSObject, NSWindowDelegate {
     private let btnRecheck: FlatButton
     private let btnClose: FlatButton
     private var downloadUrls: [Int: String] = [:]
+    private var hasFinished = false
 
     public init(initialResults: [DepCheckResult]?) {
         let w = NSWindow(
@@ -824,6 +833,8 @@ public final class EnvCheckDialog: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
+        w.isReleasedWhenClosed = false
+        w.animationBehavior = .none
         w.title = "运行环境与基础依赖检测"
         w.backgroundColor = .white
         w.appearance = NSAppearance(named: .aqua)
@@ -941,850 +952,20 @@ public final class EnvCheckDialog: NSObject, NSWindowDelegate {
     }
 
     @objc private func onClose() {
+        finishModal(code: .OK)
+    }
+
+    public func windowShouldClose(_ sender: NSWindow) -> Bool {
+        finishModal(code: .cancel)
+        return false
+    }
+
+    private func finishModal(code: NSApplication.ModalResponse) {
+        guard !hasFinished else { return }
+        hasFinished = true
+        window.delegate = nil
         window.orderOut(nil)
-        NSApp.stopModal(withCode: .OK)
-    }
-
-    public func windowWillClose(_ notification: Notification) {
-        NSApp.stopModal(withCode: .cancel)
-    }
-
-    public func runModal() {
-        window.center()
-        NSApp.runModal(for: window)
-    }
-}
-
-// MARK: - ConnectionsDialog
-
-public final class ConnectionsDialog: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
-    private let window: NSWindow
-    private let getInstances: () -> [ForwarderInstance]
-    private var selectedRuleId: String? // nil means all rules
-
-    private var cmbRuleFilter: NSPopUpButton!
-    private var lblSummary: NSTextField!
-    private var tableView: NSTableView!
-    private var btnCloseSelected: FlatButton!
-    private var btnCloseAll: FlatButton!
-
-    private var ruleIdsInDropdown: [String?] = [nil]
-    private var connections: [ConnectionSnapshot] = []
-    private var refreshTimer: Timer?
-
-    public init(getInstances: @escaping () -> [ForwarderInstance], initialRuleId: String? = nil) {
-        self.getInstances = getInstances
-        self.selectedRuleId = initialRuleId
-
-        let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 900, height: 500),
-            styleMask: [.titled, .closable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        w.title = "活跃连接管理（查看 / 断开连接）"
-        w.minSize = NSSize(width: 740, height: 360)
-        w.backgroundColor = UITheme.slateBg
-        w.appearance = NSAppearance(named: .aqua)
-        self.window = w
-        super.init()
-        self.window.delegate = self
-
-        buildUi()
-        rebuildFilterDropdown()
-        refreshConnections()
-
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.refreshConnections()
-        }
-    }
-
-    private func buildUi() {
-        let root = NSView(frame: window.contentView!.bounds)
-        root.autoresizingMask = [.width, .height]
-        window.contentView = root
-
-        let topBar = ColorBoxView()
-        topBar.fillColor = .white
-        topBar.bottomBorderColor = UITheme.slateBorder
-        topBar.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(topBar)
-
-        let lblFilter = makeLabel("筛选规则：", size: 12.5, color: UITheme.slateSubText)
-        lblFilter.translatesAutoresizingMaskIntoConstraints = false
-        topBar.addSubview(lblFilter)
-
-        cmbRuleFilter = NSPopUpButton(frame: .zero, pullsDown: false)
-        cmbRuleFilter.font = NSFont.systemFont(ofSize: 12.5)
-        cmbRuleFilter.target = self
-        cmbRuleFilter.action = #selector(onFilterChanged)
-        cmbRuleFilter.translatesAutoresizingMaskIntoConstraints = false
-        topBar.addSubview(cmbRuleFilter)
-
-        let btnRefresh = FlatButton(title: "刷新", bgColor: UITheme.slateLight, textColor: UITheme.slateText, borderColor: UITheme.slateInputBorder, fontSize: 12.5, target: self, action: #selector(onRefresh))
-        btnRefresh.translatesAutoresizingMaskIntoConstraints = false
-        topBar.addSubview(btnRefresh)
-
-        btnCloseSelected = FlatButton(title: "断开选中连接", bgColor: UITheme.redBg, textColor: UITheme.redText, borderColor: UITheme.redBorder, fontSize: 12.5, target: self, action: #selector(onCloseSelected))
-        btnCloseSelected.translatesAutoresizingMaskIntoConstraints = false
-        topBar.addSubview(btnCloseSelected)
-
-        btnCloseAll = FlatButton(title: "断开当前全部连接", bgColor: UITheme.redDot, textColor: .white, borderColor: nil, fontSize: 12.5, bold: true, target: self, action: #selector(onCloseAll))
-        btnCloseAll.translatesAutoresizingMaskIntoConstraints = false
-        topBar.addSubview(btnCloseAll)
-
-        // Table
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.hasHorizontalScroller = true
-        scroll.borderType = .noBorder
-        scroll.backgroundColor = .white
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(scroll)
-
-        tableView = NSTableView()
-        tableView.backgroundColor = .white
-        tableView.gridStyleMask = [.solidHorizontalGridLineMask]
-        tableView.gridColor = UITheme.slateBorder
-        tableView.rowHeight = 30
-        tableView.allowsMultipleSelection = true
-        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-        tableView.dataSource = self
-        tableView.delegate = self
-
-        let cols: [(String, String, CGFloat, CGFloat)] = [
-            ("colId", "ID", 64, 52),
-            ("colRule", "规则名称", 150, 90),
-            ("colType", "类型", 52, 46),
-            ("colClient", "客户端地址", 155, 110),
-            ("colTarget", "目标地址", 185, 120),
-            ("colState", "状态", 78, 66),
-            ("colDuration", "连接时长", 78, 66),
-            ("colTraffic", "流量 (↑ / ↓)", 130, 95)
-        ]
-        for (id, title, w, minW) in cols {
-            let c = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id))
-            c.title = title
-            c.width = w
-            c.minWidth = minW
-            c.resizingMask = .userResizingMask
-            tableView.addTableColumn(c)
-        }
-
-        let menu = NSMenu()
-        let miCloseSel = NSMenuItem(title: "断开选中连接", action: #selector(onContextCloseSelected), keyEquivalent: "")
-        miCloseSel.target = self
-        let miCloseRule = NSMenuItem(title: "断开该规则全部连接", action: #selector(onContextCloseRule), keyEquivalent: "")
-        miCloseRule.target = self
-        menu.addItem(miCloseSel)
-        menu.addItem(miCloseRule)
-        tableView.menu = menu
-
-        scroll.documentView = tableView
-
-        // Bottom bar
-        let bottomBar = ColorBoxView()
-        bottomBar.fillColor = .white
-        bottomBar.topBorderColor = UITheme.slateBorder
-        bottomBar.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(bottomBar)
-
-        lblSummary = makeLabel("当前显示活跃连接: 0   |   全局活跃连接: 0", size: 12, color: UITheme.slateSubText)
-        lblSummary.translatesAutoresizingMaskIntoConstraints = false
-        bottomBar.addSubview(lblSummary)
-
-        let btnClose = FlatButton(title: "关闭", bgColor: .white, textColor: UITheme.slateSubText, borderColor: UITheme.slateInputBorder, fontSize: 12.5, target: self, action: #selector(onCloseDialog))
-        btnClose.keyEquivalent = "\u{1b}"
-        btnClose.translatesAutoresizingMaskIntoConstraints = false
-        bottomBar.addSubview(btnClose)
-
-        NSLayoutConstraint.activate([
-            topBar.topAnchor.constraint(equalTo: root.topAnchor),
-            topBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            topBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            topBar.heightAnchor.constraint(equalToConstant: 50),
-
-            lblFilter.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 14),
-            lblFilter.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-
-            cmbRuleFilter.leadingAnchor.constraint(equalTo: lblFilter.trailingAnchor, constant: 4),
-            cmbRuleFilter.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            cmbRuleFilter.widthAnchor.constraint(greaterThanOrEqualToConstant: 240),
-            cmbRuleFilter.widthAnchor.constraint(lessThanOrEqualToConstant: 340),
-
-            btnRefresh.leadingAnchor.constraint(equalTo: cmbRuleFilter.trailingAnchor, constant: 10),
-            btnRefresh.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            btnRefresh.widthAnchor.constraint(equalToConstant: 60),
-            btnRefresh.heightAnchor.constraint(equalToConstant: 28),
-
-            btnCloseAll.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -14),
-            btnCloseAll.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            btnCloseAll.widthAnchor.constraint(equalToConstant: 128),
-            btnCloseAll.heightAnchor.constraint(equalToConstant: 28),
-
-            btnCloseSelected.trailingAnchor.constraint(equalTo: btnCloseAll.leadingAnchor, constant: -8),
-            btnCloseSelected.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            btnCloseSelected.widthAnchor.constraint(equalToConstant: 104),
-            btnCloseSelected.heightAnchor.constraint(equalToConstant: 28),
-
-            scroll.topAnchor.constraint(equalTo: topBar.bottomAnchor),
-            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: bottomBar.topAnchor),
-
-            bottomBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            bottomBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            bottomBar.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            bottomBar.heightAnchor.constraint(equalToConstant: 42),
-
-            lblSummary.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor, constant: 14),
-            lblSummary.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
-
-            btnClose.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor, constant: -14),
-            btnClose.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
-            btnClose.widthAnchor.constraint(equalToConstant: 80),
-            btnClose.heightAnchor.constraint(equalToConstant: 28)
-        ])
-    }
-
-    private func rebuildFilterDropdown() {
-        let insts = getInstances()
-        cmbRuleFilter.removeAllItems()
-        ruleIdsInDropdown = [nil]
-        cmbRuleFilter.addItem(withTitle: "全部规则")
-
-        var selectIdx = 0
-        for (i, inst) in insts.enumerated() {
-            let tag = inst.rule.isSsh ? "SSH" : "TCP"
-            cmbRuleFilter.addItem(withTitle: "[\(tag)] \(inst.rule.name) (:\(inst.rule.listenPort))")
-            ruleIdsInDropdown.append(inst.rule.id)
-            if inst.rule.id == selectedRuleId {
-                selectIdx = i + 1
-            }
-        }
-        cmbRuleFilter.selectItem(at: selectIdx)
-        selectedRuleId = ruleIdsInDropdown[selectIdx]
-    }
-
-    private func refreshConnections() {
-        let prevSelectedKeys: Set<String> = Set(tableView.selectedRowIndexes.compactMap { idx in
-            guard idx >= 0 && idx < connections.count else { return nil }
-            let c = connections[idx]
-            return "\(c.ruleId)#\(c.id)"
-        })
-
-        let insts = getInstances()
-        var totalGlobal = 0
-        var filtered: [ConnectionSnapshot] = []
-
-        for inst in insts {
-            let conns = inst.getActiveConnections()
-            totalGlobal += conns.count
-            if selectedRuleId == nil || inst.rule.id == selectedRuleId {
-                filtered.append(contentsOf: conns)
-            }
-        }
-
-        connections = filtered
-        tableView.reloadData()
-
-        if !prevSelectedKeys.isEmpty {
-            let newIndices = NSMutableIndexSet()
-            for (idx, c) in connections.enumerated() {
-                if prevSelectedKeys.contains("\(c.ruleId)#\(c.id)") {
-                    newIndices.add(idx)
-                }
-            }
-            if newIndices.count > 0 {
-                tableView.selectRowIndexes(newIndices as IndexSet, byExtendingSelection: false)
-            }
-        }
-
-        lblSummary.stringValue = "当前显示活跃连接: \(connections.count)   |   全局活跃连接: \(totalGlobal)   （TCP 可单条断开，SSH 断开将重置隧道）"
-        btnCloseAll.isEnabled = !connections.isEmpty
-    }
-
-    @objc private func onFilterChanged() {
-        let idx = cmbRuleFilter.indexOfSelectedItem
-        if idx >= 0 && idx < ruleIdsInDropdown.count {
-            selectedRuleId = ruleIdsInDropdown[idx]
-        } else {
-            selectedRuleId = nil
-        }
-        refreshConnections()
-    }
-
-    @objc private func onRefresh() {
-        refreshConnections()
-    }
-
-    @objc private func onCloseSelected() {
-        closeRows(tableView.selectedRowIndexes)
-    }
-
-    @objc private func onContextCloseSelected() {
-        let rows: IndexSet
-        if tableView.clickedRow >= 0 && !tableView.selectedRowIndexes.contains(tableView.clickedRow) {
-            rows = IndexSet(integer: tableView.clickedRow)
-        } else {
-            rows = tableView.selectedRowIndexes
-        }
-        closeRows(rows)
-    }
-
-    private func closeRows(_ rows: IndexSet) {
-        guard !rows.isEmpty else {
-            showAlert(title: "提示", message: "请先在列表中选择要断开的连接。", style: .informational)
-            return
-        }
-        let instMap = Dictionary(uniqueKeysWithValues: getInstances().map { ($0.rule.id, $0) })
-        var sshRulesToReset: [ForwarderInstance] = []
-        var seenSsh = Set<String>()
-
-        for row in rows where row >= 0 && row < connections.count {
-            let c = connections[row]
-            guard let inst = instMap[c.ruleId] else { continue }
-            if c.canCloseIndividually {
-                inst.closeConnection(id: c.id)
-            } else if !seenSsh.contains(c.ruleId) {
-                seenSsh.insert(c.ruleId)
-                sshRulesToReset.append(inst)
-            }
-        }
-
-        if !sshRulesToReset.isEmpty {
-            let names = sshRulesToReset.map { $0.rule.name }.joined(separator: "、")
-            let alert = NSAlert()
-            alert.messageText = "断开 SSH 隧道连接"
-            alert.informativeText = "SSH 隧道连接由 ssh 进程托管，无法仅断开单条连接。\n是否重置以下 SSH 隧道以断开其全部活动连接？\n\n\(names)"
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "重置隧道")
-            alert.addButton(withTitle: "取消")
-            if alert.runModal() == .alertFirstButtonReturn {
-                for inst in sshRulesToReset {
-                    inst.closeAllConnections()
-                }
-            }
-        }
-
-        refreshConnections()
-    }
-
-    @objc private func onContextCloseRule() {
-        let row = tableView.clickedRow >= 0 ? tableView.clickedRow : tableView.selectedRow
-        guard row >= 0 && row < connections.count else { return }
-        let targetRuleId = connections[row].ruleId
-        if let inst = getInstances().first(where: { $0.rule.id == targetRuleId }) {
-            inst.closeAllConnections()
-            refreshConnections()
-        }
-    }
-
-    @objc private func onCloseAll() {
-        guard !connections.isEmpty else { return }
-        let scopeDesc = selectedRuleId == nil ? "全部规则" : "当前筛选规则"
-        let alert = NSAlert()
-        alert.messageText = "确认断开全部连接"
-        alert.informativeText = "确定要断开「\(scopeDesc)」下的全部 \(connections.count) 条活跃连接吗？\n（TCP 规则监听端口会保持运行；SSH 规则将自动重连隧道。）"
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "全部断开")
-        alert.addButton(withTitle: "取消")
-        if alert.runModal() != .alertFirstButtonReturn { return }
-
-        let insts = getInstances()
-        for inst in insts {
-            if selectedRuleId == nil || inst.rule.id == selectedRuleId {
-                if inst.activeConnections > 0 {
-                    inst.closeAllConnections()
-                }
-            }
-        }
-        refreshConnections()
-    }
-
-    @objc private func onCloseDialog() {
-        refreshTimer?.invalidate()
-        refreshTimer = nil
-        window.orderOut(nil)
-        NSApp.stopModal(withCode: .OK)
-    }
-
-    public func windowWillClose(_ notification: Notification) {
-        refreshTimer?.invalidate()
-        refreshTimer = nil
-        NSApp.stopModal(withCode: .cancel)
-    }
-
-    public func numberOfRows(in tableView: NSTableView) -> Int {
-        return connections.count
-    }
-
-    public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard let colId = tableColumn?.identifier.rawValue, row < connections.count else { return nil }
-        let c = connections[row]
-
-        let cell = NSTableCellView()
-        let tf = NSTextField(labelWithString: "")
-        tf.lineBreakMode = .byTruncatingTail
-        tf.font = NSFont.systemFont(ofSize: 12)
-        tf.textColor = UITheme.slateText
-        tf.translatesAutoresizingMaskIntoConstraints = false
-        cell.addSubview(tf)
-        cell.textField = tf
-        NSLayoutConstraint.activate([
-            tf.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
-            tf.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
-            tf.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
-        ])
-
-        switch colId {
-        case "colId":
-            tf.stringValue = c.isSsh ? "SSH-\(c.id)" : "#\(c.id)"
-            tf.textColor = UITheme.slateMuted
-        case "colRule":
-            tf.stringValue = c.ruleName
-        case "colType":
-            tf.stringValue = c.isSsh ? "SSH" : "TCP"
-            tf.textColor = c.isSsh ? UITheme.purpleText : UITheme.primaryBlue
-            tf.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        case "colClient":
-            tf.stringValue = c.clientAddress
-            tf.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        case "colTarget":
-            tf.stringValue = c.targetAddress
-            tf.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        case "colState":
-            tf.stringValue = c.state
-            tf.textColor = c.state == "关闭中" ? UITheme.redDot : UITheme.greenDot
-            tf.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        case "colDuration":
-            tf.stringValue = c.isSsh ? "-" : formatDuration(Date().timeIntervalSince(c.connectedAt))
-            tf.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        case "colTraffic":
-            tf.stringValue = c.isSsh ? "-" : "↑ \(formatBytes(c.bytesIn)) / ↓ \(formatBytes(c.bytesOut))"
-        default:
-            break
-        }
-        return cell
-    }
-
-    public func runModal() {
-        window.center()
-        NSApp.runModal(for: window)
-    }
-}
-
-// MARK: - ConnectionsDialog
-
-public final class ConnectionsDialog: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
-    private let window: NSWindow
-    private let getInstances: () -> [ForwarderInstance]
-    private var selectedRuleId: String? // nil means all rules
-
-    private var cmbRuleFilter: NSPopUpButton!
-    private var lblSummary: NSTextField!
-    private var tableView: NSTableView!
-    private var btnCloseSelected: FlatButton!
-    private var btnCloseAll: FlatButton!
-
-    private var ruleIdsInDropdown: [String?] = [nil]
-    private var connections: [ConnectionSnapshot] = []
-    private var refreshTimer: Timer?
-
-    public init(getInstances: @escaping () -> [ForwarderInstance], initialRuleId: String? = nil) {
-        self.getInstances = getInstances
-        self.selectedRuleId = initialRuleId
-
-        let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 900, height: 500),
-            styleMask: [.titled, .closable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        w.title = "活跃连接管理（查看 / 断开连接）"
-        w.minSize = NSSize(width: 740, height: 360)
-        w.backgroundColor = UITheme.slateBg
-        w.appearance = NSAppearance(named: .aqua)
-        self.window = w
-        super.init()
-        self.window.delegate = self
-
-        buildUi()
-        rebuildFilterDropdown()
-        refreshConnections()
-
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.refreshConnections()
-        }
-    }
-
-    private func buildUi() {
-        let root = NSView(frame: window.contentView!.bounds)
-        root.autoresizingMask = [.width, .height]
-        window.contentView = root
-
-        let topBar = ColorBoxView()
-        topBar.fillColor = .white
-        topBar.bottomBorderColor = UITheme.slateBorder
-        topBar.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(topBar)
-
-        let lblFilter = makeLabel("筛选规则：", size: 12.5, color: UITheme.slateSubText)
-        lblFilter.translatesAutoresizingMaskIntoConstraints = false
-        topBar.addSubview(lblFilter)
-
-        cmbRuleFilter = NSPopUpButton(frame: .zero, pullsDown: false)
-        cmbRuleFilter.font = NSFont.systemFont(ofSize: 12.5)
-        cmbRuleFilter.target = self
-        cmbRuleFilter.action = #selector(onFilterChanged)
-        cmbRuleFilter.translatesAutoresizingMaskIntoConstraints = false
-        topBar.addSubview(cmbRuleFilter)
-
-        let btnRefresh = FlatButton(title: "刷新", bgColor: UITheme.slateLight, textColor: UITheme.slateText, borderColor: UITheme.slateInputBorder, fontSize: 12.5, target: self, action: #selector(onRefresh))
-        btnRefresh.translatesAutoresizingMaskIntoConstraints = false
-        topBar.addSubview(btnRefresh)
-
-        btnCloseSelected = FlatButton(title: "断开选中连接", bgColor: UITheme.redBg, textColor: UITheme.redText, borderColor: UITheme.redBorder, fontSize: 12.5, target: self, action: #selector(onCloseSelected))
-        btnCloseSelected.translatesAutoresizingMaskIntoConstraints = false
-        topBar.addSubview(btnCloseSelected)
-
-        btnCloseAll = FlatButton(title: "断开当前全部连接", bgColor: UITheme.redDot, textColor: .white, borderColor: nil, fontSize: 12.5, bold: true, target: self, action: #selector(onCloseAll))
-        btnCloseAll.translatesAutoresizingMaskIntoConstraints = false
-        topBar.addSubview(btnCloseAll)
-
-        // Table
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.hasHorizontalScroller = true
-        scroll.borderType = .noBorder
-        scroll.backgroundColor = .white
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(scroll)
-
-        tableView = NSTableView()
-        tableView.backgroundColor = .white
-        tableView.gridStyleMask = [.solidHorizontalGridLineMask]
-        tableView.gridColor = UITheme.slateBorder
-        tableView.rowHeight = 30
-        tableView.allowsMultipleSelection = true
-        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-        tableView.dataSource = self
-        tableView.delegate = self
-
-        let cols: [(String, String, CGFloat, CGFloat)] = [
-            ("colId", "ID", 64, 52),
-            ("colRule", "规则名称", 150, 90),
-            ("colType", "类型", 52, 46),
-            ("colClient", "客户端地址", 155, 110),
-            ("colTarget", "目标地址", 185, 120),
-            ("colState", "状态", 78, 66),
-            ("colDuration", "连接时长", 78, 66),
-            ("colTraffic", "流量 (↑ / ↓)", 130, 95)
-        ]
-        for (id, title, w, minW) in cols {
-            let c = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id))
-            c.title = title
-            c.width = w
-            c.minWidth = minW
-            c.resizingMask = .userResizingMask
-            tableView.addTableColumn(c)
-        }
-
-        let menu = NSMenu()
-        let miCloseSel = NSMenuItem(title: "断开选中连接", action: #selector(onContextCloseSelected), keyEquivalent: "")
-        miCloseSel.target = self
-        let miCloseRule = NSMenuItem(title: "断开该规则全部连接", action: #selector(onContextCloseRule), keyEquivalent: "")
-        miCloseRule.target = self
-        menu.addItem(miCloseSel)
-        menu.addItem(miCloseRule)
-        tableView.menu = menu
-
-        scroll.documentView = tableView
-
-        // Bottom bar
-        let bottomBar = ColorBoxView()
-        bottomBar.fillColor = .white
-        bottomBar.topBorderColor = UITheme.slateBorder
-        bottomBar.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(bottomBar)
-
-        lblSummary = makeLabel("当前显示活跃连接: 0   |   全局活跃连接: 0", size: 12, color: UITheme.slateSubText)
-        lblSummary.translatesAutoresizingMaskIntoConstraints = false
-        bottomBar.addSubview(lblSummary)
-
-        let btnClose = FlatButton(title: "关闭", bgColor: .white, textColor: UITheme.slateSubText, borderColor: UITheme.slateInputBorder, fontSize: 12.5, target: self, action: #selector(onCloseDialog))
-        btnClose.keyEquivalent = "\u{1b}"
-        btnClose.translatesAutoresizingMaskIntoConstraints = false
-        bottomBar.addSubview(btnClose)
-
-        NSLayoutConstraint.activate([
-            topBar.topAnchor.constraint(equalTo: root.topAnchor),
-            topBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            topBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            topBar.heightAnchor.constraint(equalToConstant: 50),
-
-            lblFilter.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 14),
-            lblFilter.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-
-            cmbRuleFilter.leadingAnchor.constraint(equalTo: lblFilter.trailingAnchor, constant: 4),
-            cmbRuleFilter.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            cmbRuleFilter.widthAnchor.constraint(greaterThanOrEqualToConstant: 240),
-            cmbRuleFilter.widthAnchor.constraint(lessThanOrEqualToConstant: 340),
-
-            btnRefresh.leadingAnchor.constraint(equalTo: cmbRuleFilter.trailingAnchor, constant: 10),
-            btnRefresh.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            btnRefresh.widthAnchor.constraint(equalToConstant: 60),
-            btnRefresh.heightAnchor.constraint(equalToConstant: 28),
-
-            btnCloseAll.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -14),
-            btnCloseAll.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            btnCloseAll.widthAnchor.constraint(equalToConstant: 128),
-            btnCloseAll.heightAnchor.constraint(equalToConstant: 28),
-
-            btnCloseSelected.trailingAnchor.constraint(equalTo: btnCloseAll.leadingAnchor, constant: -8),
-            btnCloseSelected.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            btnCloseSelected.widthAnchor.constraint(equalToConstant: 104),
-            btnCloseSelected.heightAnchor.constraint(equalToConstant: 28),
-
-            scroll.topAnchor.constraint(equalTo: topBar.bottomAnchor),
-            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: bottomBar.topAnchor),
-
-            bottomBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            bottomBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            bottomBar.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            bottomBar.heightAnchor.constraint(equalToConstant: 42),
-
-            lblSummary.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor, constant: 14),
-            lblSummary.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
-
-            btnClose.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor, constant: -14),
-            btnClose.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
-            btnClose.widthAnchor.constraint(equalToConstant: 80),
-            btnClose.heightAnchor.constraint(equalToConstant: 28)
-        ])
-    }
-
-    private func rebuildFilterDropdown() {
-        let insts = getInstances()
-        cmbRuleFilter.removeAllItems()
-        ruleIdsInDropdown = [nil]
-        cmbRuleFilter.addItem(withTitle: "全部规则")
-
-        var selectIdx = 0
-        for (i, inst) in insts.enumerated() {
-            let tag = inst.rule.isSsh ? "SSH" : "TCP"
-            cmbRuleFilter.addItem(withTitle: "[\(tag)] \(inst.rule.name) (:\(inst.rule.listenPort))")
-            ruleIdsInDropdown.append(inst.rule.id)
-            if inst.rule.id == selectedRuleId {
-                selectIdx = i + 1
-            }
-        }
-        cmbRuleFilter.selectItem(at: selectIdx)
-        selectedRuleId = ruleIdsInDropdown[selectIdx]
-    }
-
-    private func refreshConnections() {
-        let prevSelectedKeys: Set<String> = Set(tableView.selectedRowIndexes.compactMap { idx in
-            guard idx >= 0 && idx < connections.count else { return nil }
-            let c = connections[idx]
-            return "\(c.ruleId)#\(c.id)"
-        })
-
-        let insts = getInstances()
-        var totalGlobal = 0
-        var filtered: [ConnectionSnapshot] = []
-
-        for inst in insts {
-            let conns = inst.getActiveConnections()
-            totalGlobal += conns.count
-            if selectedRuleId == nil || inst.rule.id == selectedRuleId {
-                filtered.append(contentsOf: conns)
-            }
-        }
-
-        connections = filtered
-        tableView.reloadData()
-
-        if !prevSelectedKeys.isEmpty {
-            let newIndices = NSMutableIndexSet()
-            for (idx, c) in connections.enumerated() {
-                if prevSelectedKeys.contains("\(c.ruleId)#\(c.id)") {
-                    newIndices.add(idx)
-                }
-            }
-            if newIndices.count > 0 {
-                tableView.selectRowIndexes(newIndices as IndexSet, byExtendingSelection: false)
-            }
-        }
-
-        lblSummary.stringValue = "当前显示活跃连接: \(connections.count)   |   全局活跃连接: \(totalGlobal)   （TCP 可单条断开，SSH 断开将重置隧道）"
-        btnCloseAll.isEnabled = !connections.isEmpty
-    }
-
-    @objc private func onFilterChanged() {
-        let idx = cmbRuleFilter.indexOfSelectedItem
-        if idx >= 0 && idx < ruleIdsInDropdown.count {
-            selectedRuleId = ruleIdsInDropdown[idx]
-        } else {
-            selectedRuleId = nil
-        }
-        refreshConnections()
-    }
-
-    @objc private func onRefresh() {
-        refreshConnections()
-    }
-
-    @objc private func onCloseSelected() {
-        closeRows(tableView.selectedRowIndexes)
-    }
-
-    @objc private func onContextCloseSelected() {
-        let rows: IndexSet
-        if tableView.clickedRow >= 0 && !tableView.selectedRowIndexes.contains(tableView.clickedRow) {
-            rows = IndexSet(integer: tableView.clickedRow)
-        } else {
-            rows = tableView.selectedRowIndexes
-        }
-        closeRows(rows)
-    }
-
-    private func closeRows(_ rows: IndexSet) {
-        guard !rows.isEmpty else {
-            showAlert(title: "提示", message: "请先在列表中选择要断开的连接。", style: .informational)
-            return
-        }
-        let instMap = Dictionary(uniqueKeysWithValues: getInstances().map { ($0.rule.id, $0) })
-        var sshRulesToReset: [ForwarderInstance] = []
-        var seenSsh = Set<String>()
-
-        for row in rows where row >= 0 && row < connections.count {
-            let c = connections[row]
-            guard let inst = instMap[c.ruleId] else { continue }
-            if c.canCloseIndividually {
-                inst.closeConnection(id: c.id)
-            } else if !seenSsh.contains(c.ruleId) {
-                seenSsh.insert(c.ruleId)
-                sshRulesToReset.append(inst)
-            }
-        }
-
-        if !sshRulesToReset.isEmpty {
-            let names = sshRulesToReset.map { $0.rule.name }.joined(separator: "、")
-            let alert = NSAlert()
-            alert.messageText = "断开 SSH 隧道连接"
-            alert.informativeText = "SSH 隧道连接由 ssh 进程托管，无法仅断开单条连接。\n是否重置以下 SSH 隧道以断开其全部活动连接？\n\n\(names)"
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "重置隧道")
-            alert.addButton(withTitle: "取消")
-            if alert.runModal() == .alertFirstButtonReturn {
-                for inst in sshRulesToReset {
-                    inst.closeAllConnections()
-                }
-            }
-        }
-
-        refreshConnections()
-    }
-
-    @objc private func onContextCloseRule() {
-        let row = tableView.clickedRow >= 0 ? tableView.clickedRow : tableView.selectedRow
-        guard row >= 0 && row < connections.count else { return }
-        let targetRuleId = connections[row].ruleId
-        if let inst = getInstances().first(where: { $0.rule.id == targetRuleId }) {
-            inst.closeAllConnections()
-            refreshConnections()
-        }
-    }
-
-    @objc private func onCloseAll() {
-        guard !connections.isEmpty else { return }
-        let scopeDesc = selectedRuleId == nil ? "全部规则" : "当前筛选规则"
-        let alert = NSAlert()
-        alert.messageText = "确认断开全部连接"
-        alert.informativeText = "确定要断开「\(scopeDesc)」下的全部 \(connections.count) 条活跃连接吗？\n（TCP 规则监听端口会保持运行；SSH 规则将自动重连隧道。）"
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "全部断开")
-        alert.addButton(withTitle: "取消")
-        if alert.runModal() != .alertFirstButtonReturn { return }
-
-        let insts = getInstances()
-        for inst in insts {
-            if selectedRuleId == nil || inst.rule.id == selectedRuleId {
-                if inst.activeConnections > 0 {
-                    inst.closeAllConnections()
-                }
-            }
-        }
-        refreshConnections()
-    }
-
-    @objc private func onCloseDialog() {
-        refreshTimer?.invalidate()
-        refreshTimer = nil
-        window.orderOut(nil)
-        NSApp.stopModal(withCode: .OK)
-    }
-
-    public func windowWillClose(_ notification: Notification) {
-        refreshTimer?.invalidate()
-        refreshTimer = nil
-        NSApp.stopModal(withCode: .cancel)
-    }
-
-    public func numberOfRows(in tableView: NSTableView) -> Int {
-        return connections.count
-    }
-
-    public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard let colId = tableColumn?.identifier.rawValue, row < connections.count else { return nil }
-        let c = connections[row]
-
-        let cell = NSTableCellView()
-        let tf = NSTextField(labelWithString: "")
-        tf.lineBreakMode = .byTruncatingTail
-        tf.font = NSFont.systemFont(ofSize: 12)
-        tf.textColor = UITheme.slateText
-        tf.translatesAutoresizingMaskIntoConstraints = false
-        cell.addSubview(tf)
-        cell.textField = tf
-        NSLayoutConstraint.activate([
-            tf.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
-            tf.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
-            tf.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
-        ])
-
-        switch colId {
-        case "colId":
-            tf.stringValue = c.isSsh ? "SSH-\(c.id)" : "#\(c.id)"
-            tf.textColor = UITheme.slateMuted
-        case "colRule":
-            tf.stringValue = c.ruleName
-        case "colType":
-            tf.stringValue = c.isSsh ? "SSH" : "TCP"
-            tf.textColor = c.isSsh ? UITheme.purpleText : UITheme.primaryBlue
-            tf.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        case "colClient":
-            tf.stringValue = c.clientAddress
-            tf.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        case "colTarget":
-            tf.stringValue = c.targetAddress
-            tf.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        case "colState":
-            tf.stringValue = c.state
-            tf.textColor = c.state == "关闭中" ? UITheme.redDot : UITheme.greenDot
-            tf.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        case "colDuration":
-            tf.stringValue = c.isSsh ? "-" : formatDuration(Date().timeIntervalSince(c.connectedAt))
-            tf.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        case "colTraffic":
-            tf.stringValue = c.isSsh ? "-" : "↑ \(formatBytes(c.bytesIn)) / ↓ \(formatBytes(c.bytesOut))"
-        default:
-            break
-        }
-        return cell
+        NSApp.stopModal(withCode: code)
     }
 
     public func runModal() {
@@ -1829,6 +1010,8 @@ public final class WebDavSyncDialog: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
+        w.isReleasedWhenClosed = false
+        w.animationBehavior = .none
         w.title = "WebDAV 云同步（端到端加密 · 含证书）"
         w.backgroundColor = .white
         w.appearance = NSAppearance(named: .aqua)
@@ -2149,14 +1332,20 @@ public final class WebDavSyncDialog: NSObject, NSWindowDelegate {
     }
 
     @objc private func onClose() {
-        isClosed = true
-        window.orderOut(nil)
-        NSApp.stopModal(withCode: .cancel)
+        finishModal(code: .cancel)
     }
 
-    public func windowWillClose(_ notification: Notification) {
+    public func windowShouldClose(_ sender: NSWindow) -> Bool {
+        finishModal(code: .cancel)
+        return false
+    }
+
+    private func finishModal(code: NSApplication.ModalResponse) {
+        guard !isClosed else { return }
         isClosed = true
-        NSApp.stopModal(withCode: .cancel)
+        window.delegate = nil
+        window.orderOut(nil)
+        NSApp.stopModal(withCode: code)
     }
 
     public func runModal() {
@@ -2181,6 +1370,7 @@ public final class ConnectionsDialog: NSObject, NSWindowDelegate, NSTableViewDat
     private var ruleIdsInDropdown: [String?] = [nil]
     private var connections: [ConnectionSnapshot] = []
     private var refreshTimer: Timer?
+    private var hasFinished = false
 
     public init(getInstances: @escaping () -> [ForwarderInstance], initialRuleId: String? = nil) {
         self.getInstances = getInstances
@@ -2192,6 +1382,8 @@ public final class ConnectionsDialog: NSObject, NSWindowDelegate, NSTableViewDat
             backing: .buffered,
             defer: false
         )
+        w.isReleasedWhenClosed = false
+        w.animationBehavior = .none
         w.title = "活跃连接管理（查看 / 断开连接）"
         w.minSize = NSSize(width: 740, height: 360)
         w.backgroundColor = UITheme.slateBg
@@ -2513,16 +1705,24 @@ public final class ConnectionsDialog: NSObject, NSWindowDelegate, NSTableViewDat
     }
 
     @objc private func onCloseDialog() {
-        refreshTimer?.invalidate()
-        refreshTimer = nil
-        window.orderOut(nil)
-        NSApp.stopModal(withCode: .OK)
+        finishModal(code: .OK)
     }
 
-    public func windowWillClose(_ notification: Notification) {
+    public func windowShouldClose(_ sender: NSWindow) -> Bool {
+        finishModal(code: .cancel)
+        return false
+    }
+
+    private func finishModal(code: NSApplication.ModalResponse) {
+        guard !hasFinished else { return }
+        hasFinished = true
         refreshTimer?.invalidate()
         refreshTimer = nil
-        NSApp.stopModal(withCode: .cancel)
+        tableView?.dataSource = nil
+        tableView?.delegate = nil
+        window.delegate = nil
+        window.orderOut(nil)
+        NSApp.stopModal(withCode: code)
     }
 
     public func numberOfRows(in tableView: NSTableView) -> Int {
